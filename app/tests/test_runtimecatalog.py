@@ -43,6 +43,10 @@ class RuntimeCatalogTests(unittest.TestCase):
         # Archive-shape fixtures stand in for a verified publisher; crypto cases override this.
         self.signatures = patch.object(catalog, "_signature", return_value={"status": "Valid", "signer": "NVIDIA Corporation", "product": "NVIDIA Deep Learning SuperSampling"})
         self.signatures.start()
+        # these answer for the publishers themselves
+        env = patch.dict(os.environ, DLSS5_AIO_OFFLINE="")
+        env.start()
+        self.addCleanup(env.stop)
         self.old_catalog = catalog._CATALOG
         catalog._CATALOG = None
 
@@ -272,8 +276,13 @@ class RuntimeCatalogTests(unittest.TestCase):
         with patch.object(catalog.net, "json_get", side_effect=get):
             result = catalog.catalog(refresh=True)
         self.assertEqual(result["dlss"][0]["version"], "310.10.0")
-        with patch.object(catalog.net, "json_get", side_effect=OSError("offline")):
+        with patch.object(catalog.net, "json_get", side_effect=OSError("no route")):
             self.assertEqual(catalog.catalog(refresh=True), result)
+        self.assertIn("NVIDIA", catalog.unread())
+        with patch.object(catalog.net, "json_get") as asked, patch.dict(os.environ, DLSS5_AIO_OFFLINE="1"):
+            self.assertEqual(catalog.catalog(refresh=True), result)
+        asked.assert_not_called()
+        self.assertEqual(catalog.unread(), ["offline"])
 
     def test_refresh_untrusted_url_or_missing_digest_cannot_replace_pins(self):
         expected = catalog.catalog()

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/SenjuWoo/dlss5-aio/security/advisories/new
+    about: Reported privately, not as an issue.

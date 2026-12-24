@@ -75,8 +75,7 @@ for _alt in SM86_ALTERNATIVES:
 del _alt
 
 STORE = "own-fg"
-UNTRIED = ("experimental - not run on this project's own card (an RTX 40); "
-           "please share the result")
+UNTRIED = "experimental - please share the result"
 _READ_MAX = 96 * 1024 * 1024
 
 
@@ -342,7 +341,7 @@ def remove_leftovers(root: Path, man: dict | None, keep: str, log=None) -> list[
     relative names removed (the caller drops them from `preinstalled`)."""
     log = log or (lambda *_: None)
     from . import net
-    from .installer import BACKUP_SUFFIX, _atomic_copy, _displace, _record_hash
+    from .installer import BACKUP_SUFFIX, _atomic_copy, _displace, _record_hash, _unlink
     _, names = recorded(man)
     want = {n.lower() for n in dests(keep)}
     gone: list[str] = []
@@ -371,13 +370,13 @@ def remove_leftovers(root: Path, man: dict | None, keep: str, log=None) -> list[
             _atomic_copy(bak, p)
             gone.append(n)
             if original:
-                bak.unlink()
+                _unlink(bak)
                 gone.append(backup_name)
             else:
                 log(f"      kept legacy {bak.name}: its original bytes cannot be verified")
             log(f"      put your own {n} back")
         elif p.is_file():
-            p.unlink()
+            _unlink(p)
             gone.append(n)
     if gone:
         log(f"      frame generation files off: removed {', '.join(gone)}")

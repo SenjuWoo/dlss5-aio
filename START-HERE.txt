@@ -1,25 +1,26 @@
 DLSS 5 AIO
 
-Download the current portable ZIP from:
-https://github.com/SenjuWoo/dlss5-aio/releases/latest
+1. Extract the ZIP and keep the folder together.
+2. Run DLSS5-AIO.exe. Windows may warn once, because the app is not signed.
+3. Press scan, or add a game.
 
-Extract it, run DLSS5-AIO.exe, and press scan or add a game.
-The runtimes page updates existing compatible NVIDIA/AMD/Intel DLLs.
-Open a game to preview/install a compatible neural-rendering route.
-Restore original or uninstall returns verified recorded originals.
-Later edits are preserved under unused .dlss5-aio-displaced names.
-Older records without byte hashes cannot prove ownership: unverified
-files/backups stay available for review, and recovery may report incomplete.
-Read the log before retrying an incomplete operation. Close other game
-managers, updaters and emulators while AIO changes the same files.
+games       your library. Ctrl+click picks several games at once.
+a game      install neural rendering, update its DLSS files, set its driver
+            and Windows options, see its history.
+DLSS files  every DLSS, FSR and XeSS file your games ship, and the newest one.
+my PC       checks this PC, lists every change in force, and puts all of it
+            back with one button.
 
-README.md explains support boundaries, logging and recovery.
-Log: %LOCALAPPDATA%\dlss5-aio\aio.log; enable debug logging in help.
-The faster NR model shipped October 16 as nvngx_dlssnr 310.9.16, which
-carries models A and B; pick one under NR model on a game page.
-The built-in runtime versions were verified October 30; the app also asks
-the publishers for newer signed builds when it is online.
-Report buttons open a prefilled GitHub form: opening sends its details to
-GitHub, and submitting publishes them. Review the form before submitting.
-The old numbered component folders and root SHA256SUMS.txt refer to
-legacy v1.4.8, which remains available for rollback.
+Everything can be undone: "restore original" for DLSS files, "uninstall" for
+neural rendering, "put back" for driver and Windows settings. Files you edited
+afterwards are kept beside the restored ones, under a name that contains
+.dlss5-aio-displaced.
+
+Close the game, launchers that are updating it, emulators and other mod
+managers before you change a game.
+Online games: changed DLLs or injected add-ons can get an account banned. The
+app holds games with a known anti-cheat back; the driver settings do not touch
+the game's files.
+
+Log: %LOCALAPPDATA%\dlss5-aio\aio.log   Detailed log: help > debug logging
+Help, pictures, source: https://github.com/SenjuWoo/dlss5-aio

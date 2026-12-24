@@ -8,21 +8,27 @@ thread, the hidden-games list cached from settings.
 """
 from __future__ import annotations
 
+import itertools
+import queue
 import threading
 import time
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
-from .. import (anticheat, community, components, diagnose, dlss, games, gpu, installer, library, log,
+from .. import (anticheat, community, components, diagnose, dlss, foldertree, games, gpu, installer, library, log,
                 prefs, sources, update)
+from .. import i18n
 from . import art, imaging
 from . import theme as T
+from .shell import LiveText, from_engine
 
 SORTS = (("", "scan order"), ("name", "name"), ("source", "store"), ("api", "graphics api"),
          ("route", "route"), ("status", "status"))
-FILTERS = ("all", "installed", "working", "needs a look", "update")
+FILTERS = ("all", "installed", "working", "needs a look", "update", "dlss")
 ARCH = (("all", "32 + 64-bit"), ("64", "64-bit only"), ("32", "32-bit only"))
+# what the scan prints while it reads the stores and the games
+SCAN_SAYS = ("scan.inspecting", "scan.new_game", "scan.store", "scan.emulators", "scan.store_failed")
 
 
 def first_line(e: Exception) -> str:
@@ -42,6 +48,46 @@ def remember_manual(folder) -> None:
     have = [str(f) for f in (prefs.get(MANUAL_KEY, []) or []) if isinstance(f, str)]
     if str(folder).lower() not in {f.lower() for f in have}:
         prefs.set_(MANUAL_KEY, have + [str(folder)])
+
+
+def forget_manual(folder) -> None:
+    key = str(folder).lower()
+    v = prefs.get(MANUAL_KEY, [])
+    have = [f for f in (v if isinstance(v, list) else []) if isinstance(f, str)]
+    prefs.set_(MANUAL_KEY, [f for f in have if str(Path(f)).lower() != key])
+
+
+# The name a person gave a game (#rename), by its folder as Windows compares
+# names. Only the drawing reads it: logs, reports, the shared list and the
+# cover lookup keep the name the store or the folder gave.
+NAMES_KEY = "game_names"
+
+
+def name_key(folder) -> str:
+    return str(folder).lower()
+
+
+def card_words(status) -> str:
+    """A card's status in the window's language. card() keeps the English:
+    the status sort, the filters and the checks read that."""
+    s = str(status or "")
+    fixed = {"installed": i18n.t("lib.st_installed"), "needs a look": i18n.t("lib.st_look"),
+             "beta": i18n.t("lib.st_beta"), "experimental": i18n.t("lib.st_experimental"),
+             "reading...": i18n.t("lib.st_reading"), "unreadable": i18n.t("lib.st_unreadable"),
+             "choose architecture / api": i18n.t("lib.st_choose"), "unsupported": i18n.t("lib.st_unsupported")}
+    if s in fixed:
+        return fixed[s]
+    if s == "working" or s.startswith("working  "):
+        return i18n.t("lib.st_working") + s[7:]
+    if s.startswith("update (") and s.endswith(")"):
+        return i18n.t("lib.st_update", n=s[8:-1])
+    if s.startswith("reinstall - was "):
+        return i18n.t("lib.st_reinstall", api=s[16:])
+    tail = " worked for others"
+    if s.endswith(tail) and " of " in s:
+        a, b = s[:-len(tail)].split(" of ", 1)
+        return i18n.t("lib.st_shared", n=a, total=b)
+    return s
 
 
 def with_manual(gs: list) -> list:
@@ -79,7 +125,6 @@ class LibraryControl:
         self._recheck_id = 0
         self.stale: dict[str, int] = {}
         self.scanning = False
-        self.scan_note = ""
         # why the last scan stopped, drawn under the library's title; "" when it did not
         self.scan_failed = ""
         self.board = ""
@@ -97,8 +142,13 @@ class LibraryControl:
         self._lib_job = None
         self._card_memo: dict | None = None
         self._hidden_cache: set | None = None
+        self._names_cache: dict | None = None
         self.covers: dict[str, dict] = {}
         self._cover_busy: set[str] = set()
+        self._cover_todo: queue.LifoQueue = queue.LifoQueue()
+        self._cover_lock = threading.Lock()
+        self._cover_workers = 0
+        self.picked: set[str] = set()       # folders of the games picked on the library page
         # a cover found online lands on the art thread; it reaches the window
         # as an ("art", folder) message, never as a call into Tk from there
         art.listen(lambda folder: self.q.put(("art", folder)))
@@ -116,8 +166,7 @@ class LibraryControl:
         return self.sm
 
     def have_library(self) -> bool:
-        """The video player alone is not a library."""
-        return any(getattr(g, "kind", "game") != "video" for g in self.all_games)
+        return bool(self.all_games)
 
     # ------------------------------------------------------------ rows
     @staticmethod
@@ -132,17 +181,29 @@ class LibraryControl:
             level, _ = installer.reliability(g, sup.recommended)
             outlook = {installer.STABLE: "reliable", installer.BETA: "beta",
                        installer.EXPERIMENTAL: "often fails"}[level]
-            ac = anticheat.detect(g.install_dir, g.folder)
+            ac = anticheat.of_game(g)
             return ok, sup.recommended, level, outlook, ac.present, ac.summary
         except Exception as e:
             log.exception(f"inspecting {g.name}", e)
             return False
 
+    @classmethod
+    def read_row(cls, g: games.Game, sm: int | None, again: bool = False):
+        """inspect_row() for a scan. A walk that ran out of time leaves the
+        game marked, and the next scan gives it (`again`) more, once."""
+        if again and dlss.cut_short(g.folder):
+            dlss.walked(g.folder, seconds=games.RETRY_SECONDS)
+        row = cls.inspect_row(g, sm)
+        if not again and dlss.cut_short(g.folder):
+            g.partial = True
+        return row
+
     @staticmethod
-    def matches(g: games.Game, terms: list[str]) -> bool:
+    def matches(g: games.Game, terms: list[str], shown: str = "") -> bool:
+        """The search finds a game by the name it shows and by its own."""
         if not terms:
             return True
-        hay = f"{g.name} {g.folder} {g.source}".lower()
+        hay = f"{shown} {g.name} {g.folder} {g.source}".lower()
         return all(t in hay for t in terms)
 
     def row_of(self, g):
@@ -189,6 +250,74 @@ class LibraryControl:
         (hid.add if hide else hid.discard)(str(g.folder))
         prefs.set_("hidden_games", sorted(hid))
         self._hidden_cache = hid
+        self.refresh("library")
+
+    # ------------------------------------------------------------ rename / remove
+    def _names(self) -> dict:
+        if self._names_cache is None:
+            v = prefs.get(NAMES_KEY)
+            self._names_cache = {k: n for k, n in v.items() if isinstance(k, str) and isinstance(n, str)
+                                 and n.strip()} if isinstance(v, dict) else {}
+        return self._names_cache
+
+    def shown_name(self, g) -> str:
+        """The name the window shows: the person's own, else the game's."""
+        return self._names().get(name_key(g.folder)) or str(g.name)
+
+    def renamed(self, g) -> bool:
+        return name_key(g.folder) in self._names()
+
+    def rename_game(self, g, name) -> None:
+        """Show a game under another name; "" or its own name puts that back."""
+        new = str(name or "").strip()
+        names = dict(self._names())
+        key = name_key(g.folder)
+        if not new or new == str(g.name):
+            if key not in names:
+                return
+            del names[key]
+        elif names.get(key) == new:
+            return
+        else:
+            names[key] = new
+        prefs.set_(NAMES_KEY, names)
+        self._names_cache = names
+        self.refresh("library")
+        self.refresh("game", soft=True)
+
+    @staticmethod
+    def added_by_hand(g) -> bool:
+        return getattr(g, "source", "") == "Manual"
+
+    def remove_game(self, g) -> None:
+        """Take a game out of the library; its files are never touched. A game
+        added by hand leaves the list of added folders; a scanned game would
+        come back with the next scan, so it is hidden (view > hidden games)."""
+        if not self.added_by_hand(g):
+            self.set_hidden(g, True)
+            return
+        said = self.shown_name(g)
+        key = name_key(g.folder)
+        try:
+            forget_manual(g.folder)
+        except Exception:
+            log.exception("forgetting the added folder")
+        self.all_games = [x for x in self.all_games
+                          if x is not g and not (self.added_by_hand(x) and name_key(x.folder) == key)]
+        hid = self.hidden()
+        if str(g.folder) in hid:
+            hid.discard(str(g.folder))
+            prefs.set_("hidden_games", sorted(hid))
+            self._hidden_cache = hid
+        names = dict(self._names())
+        if key in names:
+            del names[key]
+            prefs.set_(NAMES_KEY, names)
+            self._names_cache = names
+        if g.exe:
+            self.forget_row(g)
+        self.remember_library()
+        self.shell.status(i18n.t("lib.removed", game=said))
         self.refresh("library")
 
     def set_sort(self, col: str) -> None:
@@ -308,7 +437,21 @@ class LibraryControl:
             return ""
         return f"{best[0]} of {best[1]} worked for others"
 
+    def set_shared_results(self, on: bool) -> None:
+        """Read what other people's games did, or not. Off drops what this
+        window already shows from it; nothing is ever sent for either."""
+        prefs.set_("shared_results", bool(on))
+        self.shared = self._community = None
+        self.others, self.others_for = [], None
+        self._worked, self._slugs = {}, None
+        if on:
+            self.load_shared()
+        self.refresh("library", soft=True)
+
     def load_shared(self) -> None:
+        if not prefs.get("shared_results", True):
+            return
+
         def work():
             try:
                 self.q.put(("shared", community.fetch()))
@@ -333,9 +476,12 @@ class LibraryControl:
                 continue
             if not self.show_hidden and str(g.folder) in hid:
                 continue
-            if not self.matches(g, terms):
+            if not self.matches(g, terms, self.shown_name(g)):
                 continue
-            if self.filter != "all":
+            if self.filter == "dlss":
+                if not self.dlss_late(g):
+                    continue
+            elif self.filter != "all":
                 kind = self.card(g)["kind"]
                 want = {"installed": ("installed", "working", "look", "update"),
                         "working": ("working",), "needs a look": ("look",),
@@ -346,7 +492,7 @@ class LibraryControl:
         if self.sort:
             def key(g):
                 if self.sort == "name":
-                    return g.name.lower()
+                    return self.shown_name(g).lower()
                 if self.sort == "source":
                     return str(g.source).lower()
                 if self.sort == "api":
@@ -357,7 +503,7 @@ class LibraryControl:
         return out
 
     def counts(self) -> dict:
-        n = {"all": 0, "installed": 0, "working": 0, "needs a look": 0, "update": 0, "hidden": 0,
+        n = {"all": 0, "installed": 0, "working": 0, "needs a look": 0, "update": 0, "dlss": 0, "hidden": 0,
              "noexe": 0}
         hid = self.hidden()
         for g in self.all_games:
@@ -382,7 +528,20 @@ class LibraryControl:
                 n["needs a look"] += 1
             if kind == "update":
                 n["update"] += 1
+            if self.dlss_late(g):
+                n["dlss"] += 1
         return n
+
+    # ------------------------------------------------------------ several games
+    def picked_games(self) -> list:
+        """The picked games still in the library, in its order."""
+        return [g for g in self.all_games if g.exe and str(g.folder) in self.picked] if self.picked else []
+
+    def hide_picked(self) -> None:
+        for g in self.picked_games():
+            self.set_hidden(g, True)
+        self.picked.clear()
+        self.refresh("library")
 
     # ------------------------------------------------------------ covers
     def cover(self, g, w: int, h: int):
@@ -392,12 +551,28 @@ class LibraryControl:
         hit = self.covers.get(key)
         if hit is not None:
             return hit
-        if key in self._cover_busy:
-            return None
-        self._cover_busy.add(key)
-        dim = str(g.folder) in self.hidden()
+        if key not in self._cover_busy:
+            self._cover_busy.add(key)
+            self._cover_todo.put((g, key, w, h))
+            with self._cover_lock:
+                if self._cover_workers < self.COVER_WORKERS:
+                    self._cover_workers += 1
+                    threading.Thread(target=self._read_covers, daemon=True).start()
+        return None
 
-        def work():
+    COVER_WORKERS = 4
+
+    def _read_covers(self) -> None:
+        """Read what is waiting, the latest request first: that is the row on
+        screen now. A few workers, not one per game - a first start with 300
+        games had 286 threads decoding at once."""
+        while True:
+            with self._cover_lock:
+                try:
+                    g, key, w, h = self._cover_todo.get_nowait()
+                except queue.Empty:
+                    self._cover_workers -= 1
+                    return
             buf, accent, kind = None, None, "none"
             try:
                 a = art.find(g)
@@ -413,8 +588,20 @@ class LibraryControl:
             except Exception:
                 log.exception(f"cover for {g.name}")
             self.q.put(("cover", (key, buf, w, h, accent, kind)))
-        threading.Thread(target=work, daemon=True).start()
-        return None
+
+    SHADES = {"": 0.9, "hover": 1.08, "dim": 0.35}
+
+    def cover_shade(self, cov: dict, shade: str = ""):
+        """A cover at rest, lit up ("hover") or darkened ("dim"). The other
+        two are made when first asked for: most are never shown."""
+        import tkinter as tk
+        if shade and shade not in cov and cov.get("buf"):
+            buf, w, h = cov["buf"]
+            try:
+                cov[shade] = imaging.photo(tk, imaging.brightness(buf, self.SHADES[shade]), w, h, self.root)
+            except Exception:
+                log.exception("making a cover image")
+        return cov.get(shade) or (cov["levels"][0] if cov["levels"] else None)
 
     def _on_cover(self, payload) -> None:
         import tkinter as tk
@@ -423,20 +610,24 @@ class LibraryControl:
         entry = {"accent": accent or T.AMBER, "kind": kind, "levels": []}
         try:
             if kind == "cover" and buf:
-                # rest and hover, and the dimmed one: six images a cover held
-                # about 1.1 MB a game at 100% scale, most of it never shown
-                entry["levels"] = [imaging.photo(tk, imaging.brightness(buf, k), w, h, self.root) for k in (0.9, 1.08)]
-                entry["dim"] = imaging.photo(tk, imaging.brightness(buf, 0.35), w, h, self.root)
+                entry["levels"] = [imaging.photo(tk, imaging.brightness(buf, self.SHADES[""]), w, h, self.root)]
+                entry["buf"] = (buf, w, h)
             elif kind == "icon" and buf:
                 ib, iw, ih = buf
                 entry["levels"] = [imaging.photo(tk, ib, iw, ih, self.root)]
-                entry["dim"] = entry["levels"][0]
         except Exception:
             log.exception("making a cover image")
         self.covers[key] = entry
+        # the oldest go; a card on screen keeps its own picture alive
+        while len(self.covers) > self.COVERS_KEPT:
+            del self.covers[next(iter(self.covers))]
         if kind != "cover":
             self.ask_online_art()
-        self.library_soon()
+        page = self.shell.page
+        if page is not None and page.name == "library":
+            page.card_changed(key.rsplit("|", 1)[0])
+
+    COVERS_KEPT = 400
 
     def library_soon(self) -> None:
         """One redraw of the library for everything that landed in the next
@@ -471,20 +662,20 @@ class LibraryControl:
     # ------------------------------------------------------------ pictures by hand
     def picture_items(self, g) -> list:
         """The menu entries that change a game's pictures."""
-        items = [("choose cover...", lambda: self.choose_picture(g, "cover")),
-                 ("choose background...", lambda: self.choose_picture(g, "hero")),
-                 ("choose logo...", lambda: self.choose_picture(g, "logo"))]
+        items = [(i18n.t("lib.pic_cover"), lambda: self.choose_picture(g, "cover")),
+                 (i18n.t("lib.pic_hero"), lambda: self.choose_picture(g, "hero")),
+                 (i18n.t("lib.pic_logo"), lambda: self.choose_picture(g, "logo"))]
         known = art.peek(g)
         if known is not None and known.chosen:
-            items.append(("use the automatic pictures", lambda: self.reset_pictures(g)))
+            items.append((i18n.t("lib.pic_auto"), lambda: self.reset_pictures(g)))
         return items
 
     def choose_picture(self, g, kind: str) -> None:
         from tkinter import filedialog
         # only what GDI+ draws: it has no WebP decoder on every Windows
         p = filedialog.askopenfilename(
-            title={"cover": "cover for", "hero": "background for", "logo": "logo for"}[kind] + f" {g.name}",
-            parent=self.root, filetypes=[("pictures", "*.jpg *.jpeg *.png *.bmp")])
+            title=i18n.t("lib.file." + kind, game=g.name),
+            parent=self.root, filetypes=[(i18n.t("lib.file_types"), "*.jpg *.jpeg *.png *.bmp")])
         if not p:
             return
 
@@ -510,10 +701,9 @@ class LibraryControl:
     def _on_picture(self, payload) -> None:
         name, kind, said = payload
         if said:
-            self.shell.error("picture not used", said)
+            self.shell.error(i18n.t("lib.pic_not_used"), said)
         else:
-            label = {"hero": "background"}.get(kind, kind)
-            self.shell.status(f"{name}: {label} set" if kind else f"{name}: automatic pictures")
+            self.shell.status(LiveText(lambda: i18n.t("lib.set." + (kind or "auto"), game=name)))
 
     def ask_online_art(self) -> None:
         """Once, when a game has no picture on this PC: may its name go to
@@ -526,9 +716,9 @@ class LibraryControl:
         def answer(on):
             self.shell.unbanner("covers")
             self.set_online_art(on)
-        self.shell.banner("covers", "some games have no cover on this PC - look them up online? "
-                                    "(sends their names to Steam's store)",
-                          [("look them up", lambda: answer(True), True), ("no", lambda: answer(False), False)])
+        self.shell.banner("covers", LiveText(lambda: i18n.t("banner.covers")),
+                          [(LiveText(lambda: i18n.t("btn.look_up")), lambda: answer(True), True),
+                           (LiveText(lambda: i18n.t("btn.no")), lambda: answer(False), False)])
 
     def set_online_art(self, on: bool) -> None:
         prefs.set_("online_art", bool(on))
@@ -556,14 +746,12 @@ class LibraryControl:
         if not got:
             return False
         gs, rows, changed = got
+        # a library saved by 2.x can still hold its video-player row
         self.all_games = [g for g in gs if getattr(g, "kind", "game") != "video" and not games.is_non_game(g)]
         self._rows.clear()
         self._rows.update(rows)
         self._recheck = {str(g.folder) for g in changed}
         self._recheck_id += 1
-        n = len([g for g in self.all_games if g.exe])
-        self.scan_note = (f"{n} games from the last scan"
-                          + (f", reading {len(self._recheck)} that changed" if self._recheck else ""))
         if changed:
             self._recheck_changed(changed)
         # 'update (n)' came up only after a scan, an install or an uninstall;
@@ -578,12 +766,13 @@ class LibraryControl:
         def work():
             rows = {}
             for g in changed:
+                again = g.partial
                 try:
                     games.enrich(g)
                 except Exception:
                     log.exception(f"re-reading {g.name}")
                 if g.exe:
-                    rows[(str(g.folder), str(g.exe))] = self.inspect_row(g, sm)
+                    rows[(str(g.folder), str(g.exe))] = self.read_row(g, sm, again)
             self.q.put(("rechecked", (gen, rows, [str(g.folder) for g in changed])))
         threading.Thread(target=work, daemon=True).start()
 
@@ -595,7 +784,6 @@ class LibraryControl:
         for f in folders:
             self._recheck.discard(f)
         if not self._recheck:
-            self.scan_note = f"{len([g for g in self.all_games if g.exe])} games"
             self.remember_library()
         self.library_soon()
 
@@ -605,26 +793,32 @@ class LibraryControl:
         self.scanning = True
         self._recheck = set()
         self._recheck_id += 1
-        self.scan_note = "scanning..."
         self.scan_failed = ""
-        self.shell.busy("scanning your stores and game folders...")
+        self.shell.busy(i18n.t("busy.scanning"))
         self.refresh("library")
 
-        def rows_for(gs, sm, only=None):
-            rows = {}
+        def rows_for(gs, sm, only=None, again=()):
+            from concurrent.futures import ThreadPoolExecutor
             todo = [g for g in gs if g.exe and (only is None or g in only)]
-            for i, g in enumerate(todo, 1):
-                self.q.put(("scan", f"checking compatibility {i}/{len(todo)}: {g.name}"))
+            count = itertools.count(1)
+
+            def one(g):
+                self.q.put(("scan", i18n.t("scan.compat", n=next(count), of=len(todo), game=g.name)))
                 started = time.monotonic()
-                rows[(str(g.folder), str(g.exe))] = self.inspect_row(g, sm)
+                row = self.read_row(g, sm, g in again)
                 if time.monotonic() - started >= 1:
                     log.write(f"checked {g.name} in {time.monotonic() - started:.1f}s")
-            return rows
+                return (str(g.folder), str(g.exe)), row
+            if not todo:
+                return {}
+            with ThreadPoolExecutor(games.workers(todo)) as pool:
+                return dict(pool.map(one, todo))
 
         def quick(cached):
             known, rows, changed = cached
             gs, fresh = games.quick_scan(known, progress=lambda m: self.q.put(("scan", m)))
             sm = self._sm()
+            again = [g for g in changed if g.partial]
             for g in changed:
                 try:
                     games.enrich(g)
@@ -632,7 +826,7 @@ class LibraryControl:
                     log.exception(f"re-reading {g.name}")
             keep = {(str(g.folder), str(g.exe)) for g in gs if g.exe}
             rows = {k: r for k, r in rows.items() if k in keep}
-            rows.update(rows_for(gs, sm, only=fresh + [c for c in changed if c in gs]))
+            rows.update(rows_for(gs, sm, only=fresh + [c for c in changed if c in gs], again=again))
             log.write(f"quick rescan: {len(fresh)} new, {len(changed)} changed, {len(gs)} in all")
             library.save(gs, rows, update.VERSION, sm)
             self.q.put(("scanned", (gs, rows)))
@@ -652,7 +846,8 @@ class LibraryControl:
                         cached = library.load(update.VERSION, self._sm())
                     except Exception:
                         log.exception("reading the library cache")
-                (quick if cached else (lambda _c: work()))(cached)
+                with foldertree.shared():          # every reader of a folder gets the same listing
+                    (quick if cached else (lambda _c: work()))(cached)
             except (sources.RateLimited, sources.Unavailable) as e:
                 self.q.put(("scanfail", str(e)))
             except Exception:
@@ -661,7 +856,7 @@ class LibraryControl:
         threading.Thread(target=start, daemon=True).start()
 
     def _on_scan(self, text: str) -> None:
-        self.shell.busy(text.lower())
+        self.shell.busy(from_engine(text, SCAN_SAYS).lower())
 
     def _on_scanned(self, payload) -> None:
         gs, rows = payload
@@ -680,10 +875,8 @@ class LibraryControl:
         self._rows = dict(rows)
         art.forget()
         n = len([g for g in allg if g.exe])
-        noexe = len([g for g in allg if not g.exe])
-        self.scan_note = f"{n} games" + (f", {noexe} folders had no executable" if noexe else "")
         self.scan_failed = ""
-        self.shell.status(f"scan complete: {n} games")
+        self.shell.status(LiveText(lambda: i18n.tn("status.scan_complete", n)))
         self.remember_library()
         self.check_stale()
         self.watch_refresh()
@@ -692,14 +885,13 @@ class LibraryControl:
     def _on_scanfail(self, text: str) -> None:
         self.scanning = False
         self.shell.busy("")
-        self.scan_note = "the scan stopped - see the log"
         text = str(text or "")
         # said under the library's title: one line in a closed log was all a
         # rate-limited scan left behind (#163)
         if "Traceback" in text or not text.strip():
-            self.scan_failed = "the scan stopped - details in the log"
+            self.scan_failed = LiveText(lambda: i18n.t("lib.scan_stopped"))
         else:
-            self.scan_failed = "the scan stopped: " + first_line(Exception(text.strip()))
+            self.scan_failed = LiveText(lambda: i18n.t("lib.scan_stopped_why", why=first_line(Exception(text.strip()))))
         self.write(text.strip().splitlines()[-1] if text.strip() else "scan failed", "err")
         if "Traceback" in text:
             self.offer_crash_report()
@@ -754,27 +946,30 @@ class LibraryControl:
         if self.busy:
             return
         targets, skipped = self.update_targets()
-        left = (f" {len(skipped)} game{'s' if len(skipped) != 1 else ''} with anti-cheat "
-                f"{'are' if len(skipped) != 1 else 'is'} left for you to update from "
-                f"{'their' if len(skipped) != 1 else 'its'} own page.") if skipped else ""
         if not targets:
-            self.shell.status("nothing to update - every installed game is current" if not skipped
-                              else "nothing updated -" + left)
+            self.shell.status(LiveText(lambda: i18n.t("lib.none_updated", left=i18n.tn("lib.left_ac", len(skipped)))
+                                   if skipped else i18n.t("status.nothing_to_update")))
             return
-        if not self.shell.ask(f"update {len(targets)} game{'s' if len(targets) != 1 else ''}?",
-                              "Each is installed again with the same route and settings. "
-                              "Backups and your own files are kept." + left,
-                              "update", "cancel"):
+        if not self.shell.ask(i18n.tn("ask.update_games.title", len(targets)), i18n.t("ask.update_games.body")
+                              + (" " + i18n.tn("lib.left_ac", len(skipped)) if skipped else ""),
+                              i18n.t("btn.update"), i18n.t("btn.cancel")):
             return
         if self.busy:
             return
-        self.busy = True
+        # a name like every other job: the game page and the watcher ask for it
+        self.busy, self.action = True, "updating"
+        self._auto_stop = False
+        self.shell.busy(i18n.t("busy.updating"), stop=self.stop_batch)
+        self.refresh("game")
 
         def work():
             done = []
             stopped = ""
-            for g in targets:
-                self.q.put(("scan", f"updating {g.name}..."))
+            for n, g in enumerate(targets, 1):
+                if getattr(self, "_auto_stop", False):
+                    self.q.put(("log", ("> stopped - the games after this were not updated", "")))
+                    break
+                self.q.put(("updstep", i18n.t("status.updating_n", n=n, of=len(targets), game=g.name)))
                 try:
                     # inside the try: a malformed record raised here, the
                     # message never came and busy stayed on for good
@@ -782,8 +977,10 @@ class LibraryControl:
                     if opt is None:
                         continue
                     # read again here: the row's answer may be older than the folder
-                    if anticheat.detect(g.install_dir, g.folder).present:
-                        self.q.put(("log", (f"{g.name}: anti-cheat found - not updated", "warn")))
+                    ac = anticheat.of_game(g)
+                    if ac.present or ac.unknown:
+                        self.q.put(("log", (f"{g.name}: {'anti-cheat found' if ac.present else ac.unknown}"
+                                            f" - not updated", "warn")))
                         continue
                     rep = installer.install(g, opt, on_log=lambda t: log.write(t))
                     done.append(g)
@@ -799,6 +996,15 @@ class LibraryControl:
             self.q.put(("updated_all", (len(done), done, len(skipped), stopped)))
         threading.Thread(target=work, daemon=True).start()
 
+    def _on_updstep(self, words: str) -> None:
+        self.shell.busy(words, stop=self.stop_batch)
+
+    def stop_batch(self) -> None:
+        """No game after the one being written; that one is finished."""
+        self._auto_stop = True
+        self.dlss_queue = []
+        self.shell.busy(i18n.t("status.stopping_batch"))
+
     def _on_updated_all(self, payload) -> None:
         stopped = ""
         if isinstance(payload, tuple):
@@ -807,7 +1013,7 @@ class LibraryControl:
         else:
             n, done, skipped = int(payload or 0), [], 0
         self.watch_refresh()
-        self.busy = False
+        self.busy, self.action = False, ""
         self.stale = {}
         self._rows.clear()
         self.shell.busy("")
@@ -815,26 +1021,43 @@ class LibraryControl:
         # update: the verdict, the offer of a next route, the DLSS build read
         for g in done:
             self.verdicts.pop(str(g.install_dir), None)
+            if g is getattr(self, "game", None) and hasattr(self, "forget_diagnosis"):
+                self.forget_diagnosis()  # the page's answer was about the old install
             try:
                 self.dlss_reread(g)
             except Exception:
                 log.exception(f"reading the DLSS files of {g.name} again")
         if done:
             prefs.set_("last_verdicts", self.verdicts)
-        self.shell.status(f"updated {n} game{'s' if n != 1 else ''}"
-                          + (f" - stopped at {stopped}: no record could be saved" if stopped else "")
-                          + (f" - {skipped} with anti-cheat left for you" if skipped else ""))
+        self.shell.status(LiveText(lambda: i18n.tn("lib.updated_n", n)
+                               + (i18n.t("lib.updated_stopped", game=stopped) if stopped else "")
+                               + (i18n.tn("lib.updated_left", skipped) if skipped else "")))
         self.check_stale()
         self.refresh("library")
+        self.refresh("game")
 
     def pick_folder(self) -> None:
         from tkinter import filedialog
-        d = filedialog.askdirectory(title="select the game folder", parent=self.root)
+        d = filedialog.askdirectory(title=i18n.t("add.pick_title"), parent=self.root)
         if not d:
             return
-        g = games.manual(Path(d))
-        if not g.exe:
-            self.shell.error("no executable here", f"No executable was found in:\n{d}")
+        self.shell.busy(i18n.t("status.reading_folder", folder=Path(d).name or d))
+
+        def work():
+            try:
+                self.q.put(("picked", (d, games.manual(Path(d)))))
+            except Exception as e:
+                log.exception("reading the picked folder", e)
+                self.q.put(("picked", (d, None)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_picked(self, payload) -> None:
+        """The folder the person chose was read: open the game in it."""
+        d, g = payload
+        if not self.busy:
+            self.shell.busy("")
+        if g is None or not g.exe:
+            self.shell.error(i18n.t("add.no_exe"), i18n.t("add.no_exe_text", folder=d))
             return
         # A game the scan already found, under a name the person did not
         # search for: open that one, and bring it back if it was hidden - a
@@ -846,7 +1069,7 @@ class LibraryControl:
                 self.set_hidden(same, False)
             self.query = ""
             self.filter = "all"
-            self.shell.status(f"{same.name} is already in the list")
+            self.shell.status(i18n.t("status.already_listed", game=same.name))
             self.open_game(same)
             return
         self.all_games.insert(0, g)

@@ -30,7 +30,6 @@ import time
 import unicodedata
 import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from . import log, net, prefs, sources
@@ -471,6 +470,7 @@ class _SwitchedOff(Exception):
 def _get(url: str, limit: int = MAX_BYTES) -> bytes | None:
     """The body, None for a clean 'not there' or an oversized answer;
     _Offline when the connection itself failed. One try, a short timeout."""
+    import urllib.request
     # Asked before every request, not once per lookup: a lookup takes several
     # (search, asset list, three pictures), and "off" means off from the
     # moment it is switched, not after the one already running is done.

@@ -35,7 +35,7 @@ import os
 import re
 import shutil
 import tempfile
-import zipfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -46,13 +46,14 @@ from . import gamelock, net, remix
 # dlss5-autopilot.json on purpose: the mod is not our install, and removing
 # DLSS 5 must never remove somebody's Remix mod with it.
 RECORD = "dlss5-remix-mod.json"
+# One line per file while an install runs, on the disk before that file is
+# touched. Writing the record again for every file took longer with each one:
+# a mod with thousands of textures spent minutes on it. Gone when the install
+# is complete and the record holds it all.
+JOURNAL = "dlss5-remix-mod.journal"
+_METADATA = (RECORD, JOURNAL, ".dlss5-aio.lock", "dlss5-autopilot.json")
 
 BACKUP_SUFFIX = ".dlss5-autopilot-backup"
-
-# A directory inside the archive is the Remix install when it carries the
-# runtime the game loads and the configuration beside it.
-_RUNTIME = {"d3d9.dll", "dinput8.dll", "ddraw.dll"}
-_CONF = {"rtx.conf", "dxvk.conf"}
 
 
 class NotAModError(RuntimeError):
@@ -105,7 +106,7 @@ def remix_root(names: list[str]) -> str | None:
     return roots[0]
 
 
-def _entries(z: zipfile.ZipFile) -> list[str]:
+def _entries(z) -> list[str]:
     return [i.filename.replace("\\", "/") for i in net.zip_entries(z) if not i.is_dir()]
 
 
@@ -114,6 +115,7 @@ def inspect(zip_path: Path) -> tuple[str, list[str]]:
 
     Raises NotAModError when the archive holds no Remix install.
     """
+    import zipfile
     with zipfile.ZipFile(zip_path) as z:
         names = _entries(z)
     root = remix_root(names)
@@ -167,7 +169,7 @@ def _safe_target(root_dir: Path, rel: str) -> Path:
 
 
 def install(mod_url: str, game_dir: Path, log=None, progress=None) -> list[str]:
-    with gamelock.locked(game_dir), net.cache_locked():
+    with gamelock.game_locked(game_dir), net.cache_locked():
         return _install(mod_url, Path(game_dir), log, progress)
 
 
@@ -184,6 +186,16 @@ def _save(game_dir: Path, record: dict) -> None:
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _add(record: dict, line: dict) -> None:
+    """Put one journal line into the record."""
+    rel = line["file"]
+    record["files"].append(rel)
+    record["hashes"][rel] = line["written"]
+    if line["original"]:
+        record["backups"].append(rel + BACKUP_SUFFIX)
+        record["backup_hashes"][rel + BACKUP_SUFFIX] = line["original"]
 
 
 def _identity(path: Path) -> dict:
@@ -216,6 +228,7 @@ def _install(mod_url: str, game_dir: Path, log=None, progress=None) -> list[str]
     Refuses when a Remix runtime is already there: that is somebody's working
     mod, possibly a different one, and overwriting it is not this tool's call.
     """
+    import zipfile
     log = log or (lambda *_: None)
     game_dir = Path(game_dir)
     if (game_dir / RECORD).exists():
@@ -230,7 +243,7 @@ def _install(mod_url: str, game_dir: Path, log=None, progress=None) -> list[str]
     f = resolve(mod_url)
     log(f"      {f.name} ({f.tag}, {net.human(f.size)})")
     z = net.download(f.url, f"remixmod-{repo_of(mod_url).replace('/', '-')}-"
-                            f"{f.tag}-{f.name}", progress=progress)
+                            f"{f.tag}-{f.name}", progress=progress, expected_size=f.size)
     root, lands = inspect(z)
     if root:
         log(f"      the mod sits under {root}/ inside the archive")
@@ -239,22 +252,25 @@ def _install(mod_url: str, game_dir: Path, log=None, progress=None) -> list[str]
 
     pre = f"{root}/" if root else ""
     record = {"format": 2, "mod_url": mod_url, "tag": f.tag, "asset": f.name,
-              "files": [], "backups": [], "hashes": {}, "backup_hashes": {}, "complete": False}
+              "asset_sha256": net.sha256(z), "files": [], "backups": [],
+              "hashes": {}, "backup_hashes": {}, "complete": False}
     # Validate the complete member mapping before backing up or replacing a file.
     with zipfile.ZipFile(z) as zf:
         members = [(item, item.filename.replace("\\", "/")[len(pre):])
                    for item in net.zip_entries(zf) if not item.is_dir()
                    and item.filename.replace("\\", "/").startswith(pre)]
-        for item, rel in members:
+        for _item, rel in members:
             target = _safe_target(game_dir, rel)
-            if (target.name.casefold() in (RECORD, ".dlss5-aio.lock", "dlss5-autopilot.json")
+            if (target.name.casefold() in _METADATA
                     or target.name.casefold().endswith(BACKUP_SUFFIX)):
                 raise NotAModError(f"The archive attempts to overwrite recovery metadata: {rel}")
             if target.with_name(target.name + BACKUP_SUFFIX).exists():
                 raise NotAModError(f"An existing backup for {rel} belongs to an earlier operation; preserving it.")
+    journal = _safe_target(game_dir, JOURNAL)
+    journal.unlink(missing_ok=True)       # left without its record it says nothing
     _save(game_dir, record)
     try:
-        with zipfile.ZipFile(z) as zf:
+        with zipfile.ZipFile(z) as zf, journal.open("a", encoding="utf8") as lines:
             for i, (item, rel) in enumerate(members):
                 target = _safe_target(game_dir, rel)
                 bak = target.with_name(target.name + BACKUP_SUFFIX)
@@ -263,12 +279,11 @@ def _install(mod_url: str, game_dir: Path, log=None, progress=None) -> list[str]
                     temporary = Path(handle.name)
                 try:
                     net._copy_member(zf, item, temporary)
-                    record["files"].append(rel)
-                    record["hashes"][rel] = _identity(temporary)
-                    if original:
-                        record["backups"].append(rel + BACKUP_SUFFIX)
-                        record["backup_hashes"][rel + BACKUP_SUFFIX] = original
-                    _save(game_dir, record)
+                    line = {"file": rel, "written": _identity(temporary), "original": original}
+                    lines.write(json.dumps(line) + "\n")
+                    lines.flush()
+                    os.fsync(lines.fileno())
+                    _add(record, line)
                     if original:
                         _copy(target, bak, source_identity=original)
                     _copy(temporary, target, original, record["hashes"][rel])
@@ -286,6 +301,8 @@ def _install(mod_url: str, game_dir: Path, log=None, progress=None) -> list[str]
         except Exception as recovery:
             log(f"      Recovery is incomplete; {RECORD} and original backups remain: {recovery}")
         raise
+    with suppress(OSError):               # a complete record is read without it
+        journal.unlink()
     written = record["files"]
     log(f"      {len(written)} files written; '{RECORD}' records them so the "
         f"mod can be taken back out")
@@ -296,13 +313,35 @@ def installed(game_dir: Path) -> dict | None:
     """The record of a mod this tool installed here, or None."""
     try:
         data = json.loads((Path(game_dir) / RECORD).read_text(encoding="utf8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("complete") is False:
+        _replay(Path(game_dir), data)
+    return data
+
+
+def _replay(game_dir: Path, record: dict) -> None:
+    """Add what the journal of an install that did not finish lists."""
+    try:
+        lines = (game_dir / JOURNAL).read_text(encoding="utf8", errors="replace").splitlines()
+    except OSError:
+        return
+    for i, line in enumerate(lines, 1):
+        try:
+            _add(record, json.loads(line))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # The last line was cut short: its file was not touched yet.
+            # Anywhere else files are missing from the list, and _remove()
+            # refuses a record of another format.
+            if i < len(lines):
+                record["format"] = 0
+            return
 
 
 def remove(game_dir: Path, log=None) -> list[str]:
-    with gamelock.locked(game_dir):
+    with gamelock.game_locked(game_dir):
         return _remove(Path(game_dir), log)
 
 
@@ -323,7 +362,7 @@ def _remove(game_dir: Path, log=None) -> list[str]:
         raise NotAModError("The Remix recovery record has an invalid file list; preserving it.")
     for rel in files + backups:
         target = _safe_target(game_dir, rel)
-        if target.name.casefold() in (RECORD, ".dlss5-aio.lock", "dlss5-autopilot.json"):
+        if target.name.casefold() in _METADATA:
             raise NotAModError("The Remix recovery record targets recovery metadata; preserving it.")
     if len(set(rel.casefold() for rel in files + backups)) != len(files + backups):
         raise NotAModError("The Remix recovery record repeats a file; preserving it.")
@@ -381,5 +420,7 @@ def _remove(game_dir: Path, log=None) -> list[str]:
     if failures:
         raise NotAModError(f"Recovery incomplete; {RECORD} was retained. " + "; ".join(failures))
     _safe_target(game_dir, RECORD).unlink()
+    with suppress(OSError):
+        _safe_target(game_dir, JOURNAL).unlink()
     log(f"      removed {len(gone)} files")
     return gone

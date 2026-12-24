@@ -23,11 +23,16 @@ import hashlib
 import json
 import os
 import re
+import struct
+import sys
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import pathlib
 from pathlib import Path
-from typing import Callable
+
+from . import foldertree, watch
 
 
 def _isdir(p) -> bool:
@@ -68,6 +73,39 @@ def drive_letters(always: str) -> str:
     extra = sorted(letter for letter, kind in _logical_drives().items()
                    if kind in (FIXED, REMOVABLE) and letter not in always and letter not in "AB")
     return always + "".join(extra)
+
+
+def spins(drive: str) -> bool:
+    r"""Is this drive ("D:") a hard disk, which loses time to every seek?
+
+    Windows is asked for the seek penalty. False is also the answer for a
+    drive that does not say: a network share, a stick, a virtual disk.
+    """
+    if not re.fullmatch(r"[A-Za-z]:", drive):
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as w
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = w.HANDLE
+        kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE]
+        kernel.DeviceIoControl.argtypes = [w.HANDLE, w.DWORD, w.LPVOID, w.DWORD, w.LPVOID, w.DWORD,
+                                           ctypes.POINTER(w.DWORD), w.LPVOID]
+        kernel.CloseHandle.argtypes = [w.HANDLE]
+        # no access rights asked for: enough to query, and open to every account
+        handle = kernel.CreateFileW(rf"\\.\{drive}", 0, 3, None, 3, 0, None)
+        if handle in (None, w.HANDLE(-1).value):
+            return False
+        try:
+            SEEK_PENALTY, QUERY_PROPERTY = 7, 0x2D1400
+            ask, said, size = struct.pack("<3I", SEEK_PENALTY, 0, 0), ctypes.create_string_buffer(12), w.DWORD()
+            return bool(kernel.DeviceIoControl(handle, QUERY_PROPERTY, ask, len(ask), said, len(said),
+                                               ctypes.byref(size), None)
+                        and size.value >= 9 and said.raw[8] != 0)
+        finally:
+            kernel.CloseHandle(handle)
+    except Exception:
+        return False
 
 
 @dataclass
@@ -259,43 +297,39 @@ def _registry_locations() -> list[Path]:
     return out
 
 
+def _known_below(folder: str, levels: int, seen: dict[str, int]) -> Iterator[Path]:
+    r"""The emulator programs in `folder` and `levels` folders down.
+
+    The roots lie inside each other (D:\ and D:\Games), so `seen` keeps how
+    far down each folder was read: going as far again is skipped, going
+    further is not. A folder that cannot be read lists as empty.
+    """
+    key = os.path.normcase(folder)
+    if seen.get(key, -1) >= levels:
+        return
+    seen[key] = levels
+    dirs, files, _links, _junctions = foldertree.listing(folder)
+    for name in files:
+        if name.lower() in _BY_EXE:
+            yield Path(folder, name)
+    if levels:
+        for name in dirs:
+            if not name.startswith("."):
+                yield from _known_below(os.path.join(folder, name), levels - 1, seen)
+
+
 def scan(progress=None) -> list[tuple[Profile, Path]]:
     """(profile, exe) pairs for known emulator executables."""
     found: dict[Path, tuple[Profile, Path]] = {}
-
-    def consider(f: Path) -> None:
-        p = _BY_EXE.get(f.name.lower())
-        if p:
-            try:
-                found.setdefault(f.resolve(), (p, f))
-            except OSError:
-                pass
-
-    roots = _registry_locations() + _search_roots()
-    for r in roots:
+    seen: dict[str, int] = {}
+    for r in _registry_locations() + _search_roots():
         if progress:
             progress(f"Looking for emulators: {r}")
-        try:
-            # Search the root and two levels below it
-            for f in r.glob("*.exe"):
-                consider(f)
-            for sub in r.iterdir():
-                if not sub.is_dir() or sub.name.startswith("."):
-                    continue
-                try:
-                    for f in sub.glob("*.exe"):
-                        consider(f)
-                    for sub2 in sub.iterdir():
-                        if sub2.is_dir() and not sub2.name.startswith("."):
-                            try:
-                                for f in sub2.glob("*.exe"):
-                                    consider(f)
-                            except OSError:
-                                continue
-                except OSError:
-                    continue
-        except OSError:
-            continue
+        for f in _known_below(os.path.abspath(r), 2, seen):
+            try:
+                found.setdefault(f.resolve(), (_BY_EXE[f.name.lower()], f))
+            except OSError:
+                continue
     return list(found.values())
 
 
@@ -525,6 +559,11 @@ def _write(path: Path, text: str) -> None:
 BACKEND_RECORD_SUFFIX = ".dlss5-aio-backend.json"
 
 
+class BackendChanged(OSError):
+    """The person chose another backend after the install. Theirs stays, and so
+    does the record; an uninstall has nothing left to do here."""
+
+
 def _backend_record(cfg: Path, spec: _Backend) -> dict:
     """Only a durable byte record proves that an adjacent backup is ours to restore."""
     record = cfg.with_name(cfg.name + BACKEND_RECORD_SUFFIX)
@@ -642,6 +681,42 @@ def backend_status(profile: Profile, exe: Path) -> tuple[str, Path | None]:
     return _UNKNOWN, None
 
 
+def _open_in(profile: Profile, exe: Path, cfg: Path) -> str:
+    """The running program that holds `cfg` in memory, or "".
+
+    A file beside the emulator belongs to that copy alone; one under
+    Documents is shared by every copy on the PC.
+    """
+    names = {exe.name.lower(), *(n.lower() for n in profile.exes)}
+    running = watch.procs()
+    if cfg.is_relative_to(exe.parent):
+        here = watch.from_folder(exe.parent, running)
+        running = [p for p in running if not p.path or p in here]
+    return next((p.name for p in running if p.name.lower() in names), "")
+
+
+@contextmanager
+def _changing(profile: Profile, exe: Path, cfg: Path) -> Iterator[None]:
+    """Around every change to an emulator's settings file.
+
+    An emulator reads the file when it starts and writes it back when it
+    closes, so a change made in between is undone without a word.
+    """
+    name = _open_in(profile, exe, cfg)
+    if name:
+        raise OSError(f"{name} is running and writes its settings back when it closes. Close it and try again; "
+                      f"{cfg.name} was not changed.")
+    try:
+        yield
+    except (PermissionError, FileNotFoundError) as error:
+        # controlled folder access answers with either of the two
+        if not cfg.parent.is_dir():
+            raise
+        raise OSError(f"Windows refused the change to {cfg}. If 'Controlled folder access' is on (Windows Security > "
+                      f"Virus & threat protection > Ransomware protection), allow {Path(sys.executable).name} there "
+                      f"and try again.") from error
+
+
 def set_backend(profile: Profile, exe: Path) -> list[str]:
     """Switch the emulator to its best DXGI backend and say what changed.
 
@@ -672,24 +747,33 @@ def set_backend(profile: Profile, exe: Path) -> list[str]:
         record = cfg.with_name(cfg.name + BACKEND_RECORD_SUFFIX)
         net.inside(cfg.parent, str(backup.absolute()), absolute_ok=True)
         net.inside(cfg.parent, str(record.absolute()), absolute_ok=True)
-        original = net.sha256(cfg)
-        if backup.exists() or record.exists():
-            data = _backend_record(cfg, spec)
-            if not backup.is_file() or net.sha256(backup) != data["original_sha256"]:
-                raise OSError(f"{cfg.name}: its original backend backup is missing or changed; no setting was replaced.")
-        else:
-            data = {"target": spec.target, "original_sha256": original}
-        replacement = "".join(_set_value(lines, spec, spec.target))
-        # The record precedes the config write so a failed swap remains recoverable.
-        data["written_sha256"] = hashlib.sha256(replacement.encode("utf8", errors="surrogateescape")).hexdigest()
-        _write(record, json.dumps(data, indent=2))
-        if not backup.exists():
-            _atomic_copy(cfg, backup)
-        if net.sha256(backup) != data["original_sha256"]:
-            raise OSError(f"{cfg.name} changed while its original backup was staged; no setting was replaced.")
-        if net.sha256(cfg) != original:
-            raise OSError(f"{cfg.name} changed during its backend update; no setting was replaced.")
-        _write(cfg, replacement)
+        with _changing(profile, exe, cfg):
+            original = net.sha256(cfg)
+            if original != hashlib.sha256(text.encode("utf8", errors="surrogateescape")).hexdigest():
+                # an emulator that closed just now wrote its settings after they were read above
+                raise OSError(f"{cfg.name} changed during its backend update; no setting was replaced.")
+            if backup.exists() or record.exists():
+                data = _backend_record(cfg, spec)
+                if not backup.is_file() or net.sha256(backup) != data["original_sha256"]:
+                    raise OSError(f"{cfg.name}: its original backend backup is missing or changed; "
+                                  "no setting was replaced.")
+                if raw != _raw_value(_read(backup).splitlines(keepends=True), spec):
+                    # chosen by the person after the last install: what the next uninstall gives back
+                    _atomic_copy(cfg, backup)
+                    data["original_sha256"] = original
+            else:
+                data = {"target": spec.target, "original_sha256": original}
+            replacement = "".join(_set_value(lines, spec, spec.target))
+            # The record precedes the config write so a failed swap remains recoverable.
+            data["written_sha256"] = hashlib.sha256(replacement.encode("utf8", errors="surrogateescape")).hexdigest()
+            _write(record, json.dumps(data, indent=2))
+            if not backup.exists():
+                _atomic_copy(cfg, backup)
+            if net.sha256(backup) != data["original_sha256"]:
+                raise OSError(f"{cfg.name} changed while its original backup was staged; no setting was replaced.")
+            if net.sha256(cfg) != original:
+                raise OSError(f"{cfg.name} changed during its backend update; no setting was replaced.")
+            _write(cfg, replacement)
         old = _human(spec, raw) if raw is not None else "(not set)"
         where = f"[{spec.section}] {spec.key}" if spec.section else spec.key
         return [f"{profile.name}: {cfg}: {where}: {old} -> {spec.target_name}",
@@ -719,31 +803,34 @@ def restore_backend(profile: Profile, exe: Path) -> list[str]:
                     notes.append(f"{profile.name}: backend already restored in {cfg}")
                     continue
                 raise OSError(f"{cfg.name}: its original backend backup is missing; recovery record kept.")
-            if net.sha256(backup) != data["original_sha256"]:
-                raise OSError(f"{cfg.name}: its original backend backup changed; config and backup kept.")
-            original = _read(backup)
-            original_lines = original.splitlines(keepends=True)
-            if cfg.exists():
-                current = _read(cfg)
-                current_lines = current.splitlines(keepends=True)
-                raw = _raw_value(current_lines, spec)
-                previous = _raw_value(original_lines, spec)
-                if raw not in (spec.target, previous):
-                    raise OSError(f"{cfg.name}: its backend was changed after installation; config and backup kept.")
-                # Compare with the first generated config, not a later reinstall's full-file hash.
-                initial = "".join(_set_value(original_lines, spec, spec.target))
-                if current == initial or current == original:
-                    _atomic_copy(backup, cfg)
+            with _changing(profile, exe, cfg):
+                if net.sha256(backup) != data["original_sha256"]:
+                    raise OSError(f"{cfg.name}: its original backend backup changed; config and backup kept.")
+                original = _read(backup)
+                original_lines = original.splitlines(keepends=True)
+                if cfg.exists():
+                    current = _read(cfg)
+                    current_lines = current.splitlines(keepends=True)
+                    raw = _raw_value(current_lines, spec)
+                    previous = _raw_value(original_lines, spec)
+                    if raw not in (spec.target, previous):
+                        raise BackendChanged(f"{cfg.name}: its backend was changed after installation; "
+                                             "config and backup kept.")
+                    # Compare with the first generated config, not a later reinstall's full-file hash.
+                    initial = "".join(_set_value(original_lines, spec, spec.target))
+                    if current == initial or current == original:
+                        _atomic_copy(backup, cfg)
+                    else:
+                        at = _find_line(current_lines, spec)
+                        merged = (_set_value(current_lines, spec, previous) if previous is not None
+                                  else [line for i, line in enumerate(current_lines) if i != at])
+                        _write(cfg, "".join(merged))
                 else:
-                    merged = (_set_value(current_lines, spec, previous) if previous is not None
-                              else [line for i, line in enumerate(current_lines) if i != _find_line(current_lines, spec)])
-                    _write(cfg, "".join(merged))
-            else:
-                _atomic_copy(backup, cfg)
-            data["restored_sha256"] = net.sha256(cfg)
-            _write(record, json.dumps(data, indent=2))
-            backup.unlink()
-            record.unlink()
+                    _atomic_copy(backup, cfg)
+                data["restored_sha256"] = net.sha256(cfg)
+                _write(record, json.dumps(data, indent=2))
+                backup.unlink()
+                record.unlink()
             notes.append(f"{profile.name}: restored {cfg} from its backup")
     if not notes:
         notes.append(f"{profile.name}: no backend backup to restore")

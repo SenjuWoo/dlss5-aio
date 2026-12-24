@@ -1,51 +1,47 @@
-name: Bug report
-description: Something is broken or does not behave as documented.
+name: Something does not work
+description: The app, an install, an update or a restore did not do what it should.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Check the README's troubleshooting section and search existing issues first.
+        The quickest way to a useful report is the app itself: **did it work?** on the game's page checks the
+        installation and prepares a report for you to read before it is sent.
 
-        For a security problem, do not open an issue — use the private advisory
-        link in SECURITY.md.
+        Security problems go to a [private advisory](https://github.com/SenjuWoo/dlss5-aio/security/advisories/new).
   - type: textarea
-    id: what-happened
+    id: what
     attributes:
-      label: What happened
-      description: What you saw, and what you expected instead.
+      label: What happened, and what you expected
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
-      description: The shortest sequence that shows the problem.
+      label: Steps that show it
       placeholder: |
         1.
         2.
-        3.
-    validations:
-      required: true
   - type: input
     id: version
     attributes:
-      label: Version
-      description: The release tag or commit you are running.
+      label: Version of the app
+      placeholder: 3.0.0
     validations:
       required: true
   - type: input
-    id: environment
+    id: game
     attributes:
-      label: Environment
-      description: OS, game build, runtime or toolchain version — whichever applies here.
-    validations:
-      required: true
+      label: Game and store
+      placeholder: Cyberpunk 2077, Steam
+  - type: input
+    id: hardware
+    attributes:
+      label: Graphics card, driver, Windows version
+      placeholder: RTX 4080, 621.47, Windows 11 25H2
   - type: textarea
-    id: logs
+    id: log
     attributes:
-      label: Logs
-      description: Paste the relevant lines. The README names where the log lives.
+      label: Log
+      description: The end of `%LOCALAPPDATA%\dlss5-aio\aio.log`. Take out anything you do not want public.
       render: text
-    validations:
-      required: false

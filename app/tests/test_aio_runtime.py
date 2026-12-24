@@ -6,7 +6,6 @@ hashes, VERSIONINFO parsing, backup records and OS locks are real.
 import os
 import subprocess
 import sys
-import os
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 import tempfile
 import threading
@@ -18,7 +17,7 @@ APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
 sys.path.insert(0, str(APP / "_tools"))
 from fake_pe import dll
-from core import dlss, dlssupdate as du, gamelock, games, net, pe, prefs
+from core import dlss, dlssupdate as du, gamelock, games, pe, prefs
 
 
 class RuntimeIntegration(unittest.TestCase):

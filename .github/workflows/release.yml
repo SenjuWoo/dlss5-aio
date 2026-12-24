@@ -1,0 +1,50 @@
+name: release
+
+# Pushing the tag v<version> publishes the files CI already built, tested and signed for
+# that commit on main. Nothing is built here, so what people download is what was tested.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: The tag names this version, on main
+        run: |
+          version=$(python3 scripts/check_release.py --print-version)
+          test "$TAG" = "v$version" || { echo "::error::$TAG is not v$version"; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::this commit is not on main"; exit 1; }
+          python3 scripts/check_release.py --notes "$version" > notes.md
+          cat notes.md
+      - name: Fetch what CI built for this commit
+        run: |
+          run=$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          test -n "$run" || { echo "::error::CI has not passed on main for $GITHUB_SHA"; exit 1; }
+          gh run download "$run" --name DLSS5-AIO-win-x64 --dir dist
+          ls -l dist
+          test -f "dist/DLSS5-AIO-$TAG-win-x64.zip"
+          (cd dist && sha256sum --check --ignore-missing --strict SHA256SUMS.txt)
+          gh attestation verify "dist/DLSS5-AIO-$TAG-win-x64.zip" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --source-digest "$GITHUB_SHA"
+      - name: Draft, compare, publish
+        run: |
+          gh release create "$TAG" --draft --verify-tag --title "DLSS 5 AIO ${TAG#v}" --notes-file notes.md "dist/DLSS5-AIO-$TAG-win-x64.zip" dist/SHA256SUMS.txt
+          gh release download "$TAG" --dir public
+          for f in "DLSS5-AIO-$TAG-win-x64.zip" SHA256SUMS.txt; do cmp "dist/$f" "public/$f"; done
+          gh release edit "$TAG" --draft=false --latest

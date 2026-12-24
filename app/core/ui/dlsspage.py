@@ -1,8 +1,9 @@
-"""The dlss page: which DLSS each game ships, how far behind NVIDIA's newest it
-is, and one button to move it forward or back.
+"""The DLSS files page: which DLSS, FSR and XeSS files each game ships, how far
+behind their publishers' newest they are, and one button to move them forward
+or back.
 
-One row per game that ships NVIDIA's runtimes. A row that is behind carries
-the accent on its left edge and a primary button; an anti-cheat game is
+One row per game that ships any. A row that is behind carries a primary
+button; an anti-cheat game is
 dimmed and names its anti-cheat; a running game says so instead of offering
 a swap that Windows would refuse. The page opens on the last scan and scans
 again on its own when that is old or the library has new games.
@@ -13,22 +14,33 @@ import re
 import time
 
 from .. import dlssupdate as du
+from ..i18n import t, tn
 from . import theme as T
 from .shell import Page
 
 SHORT = du.LABEL
 
 
-def _ago(t: float) -> str:
-    s = max(0, time.time() - float(t or 0))
+def newest_words(news: dict) -> list[str]:
+    """The newest build of each publisher, in words a player knows: "DLSS
+    310.9.16", not a row of bare numbers."""
+    out = []
+    for word, families in (("DLSS", ("dlss", "dlssd", "dlssg")), ("FSR", ("fsr4", "fsr31_dx12")), ("XeSS", ("xess",))):
+        ver = next((str(news[f].get("version") or "") for f in families if isinstance(news.get(f), dict)), "")
+        if ver:
+            out.append(f"{word} {'.'.join(ver.split('.')[:3])}")
+    return out
+
+
+def _ago(at: float) -> str:
+    s = max(0, time.time() - float(at or 0))
     if s < 90:
-        return "just now"
+        return t("dlss.just_now")
     if s < 5400:
-        return f"{int(s // 60)} min ago"
+        return tn("dlss.min_ago", int(s // 60))
     if s < 36 * 3600:
-        return f"{int(s // 3600)} h ago"
-    d = int(s // 86400)
-    return f"{d} day{'s' if d != 1 else ''} ago"
+        return tn("dlss.hours_ago", int(s // 3600))
+    return tn("dlss.days_ago", int(s // 86400))
 
 
 class DlssPage(Page):
@@ -52,7 +64,7 @@ class DlssPage(Page):
 
     def refresh(self) -> int:
         self.shell.redraw()
-        return self.shell.content_h
+        return self.shell.page_h
 
     # ------------------------------------------------------------ header
     def draw(self, width: int) -> int:
@@ -64,63 +76,61 @@ class DlssPage(Page):
         rows = a.dlss_rows()
         todo = a.dlss_todo()
         busy = bool(a.dlss_job or a.dlss_scanning)
-        c.create_text(pad, T.px(56), text="runtime updates", font=T.display(34), fill=T.TEXT, anchor="w", tags=tags)
+        title = t("title.dlss")
+        c.create_text(pad, T.px(56), text=title, font=T.display(34), fill=T.TEXT, anchor="w", tags=tags)
         right = width - pad
+        room = width - 2 * pad
         if todo:
-            label = f"update all ({len(todo)})"
-            bw = T.width(label, T.mono(11, True)) + T.px(70)
+            label = f"{t('btn.update_all')} ({len(todo)})"
+            bw = k.button_width(label, "download")
             k.button(right - bw, T.px(36), bw, label, a.dlss_update_all, glyph="download", kind="primary",
                      h=T.px(44), tags=tags, enabled=not busy and not a.busy)
             right -= bw + T.px(24)
         if a.have_library() and data.get("at"):
-            tag, wid = k.link(right, T.px(58), "check again", lambda: None if busy else a.dlss_scan(fresh=True),
+            tag, wid = k.link(right, T.px(58), t("dlss.check_again"), lambda: None if busy else a.dlss_scan(fresh=True),
                               glyph="refresh", anchor="e", tags=tags, colour=T.DIM if busy else T.MUTED,
-                              tip="wait for the current job" if busy else "reads every game's dlss files again")
+                              tip=t("dlss.tip_wait") if busy else t("dlss.tip_again"))
+            if right - wid < pad + T.width(title, T.display(34)) + T.px(24):
+                # no room beside the title: at the end of the line under it
+                c.move(tag, width - pad - right, T.px(96 - 58))
+                room -= wid + T.px(24)
         # what this does, and the one caution, in a line
-        say = "NVIDIA / AMD / Intel runtimes. Verified downloads; original files kept."
-        warn = "online games: keep their own."
+        say = T.wrap(t("dlss.say"), T.mono(10), room, 3)
+        warn = t("dlss.warn")
         f = T.mono(10)
-        room = width - 2 * pad
-        c.create_text(pad, T.px(96), text=T.fit(say, f, room), font=f, fill=T.MUTED, anchor="w", tags=tags)
-        sw = T.width(say, f) + T.width("  ", f)
-        if sw + T.width(warn, f) <= room:
-            c.create_text(pad + sw, T.px(96), text=warn, font=f, fill=T.AMBER, anchor="w", tags=tags)
-            y = T.px(138)
-        else:
-            c.create_text(pad, T.px(118), text=warn, font=f, fill=T.AMBER, anchor="w", tags=tags)
-            y = T.px(158)
-        y = self._band(pad, y, width, data)
+        y = T.px(96) + self.under_title(t("dlss.say"), pad, T.px(96), room)
+        sw = T.width(say[-1], f) + T.width("  ", f)
+        if sw + T.width(warn, f) > room:
+            sw, y = 0, y + T.px(22)
+        c.create_text(pad + sw, y, text=warn, font=f, fill=T.AMBER, anchor="w", tags=tags)
+        y = self._band(pad, y + T.px(42), width, data)
         if not a.have_library():
-            return self._empty(pad, y, "no games yet",
-                               "find your games first; this page reads the runtimes each one ships.",
-                               ("go to games", self.shell.home, "game"))
+            return self._empty(pad, y, t("dlss.no_games"), t("dlss.no_games_text"),
+                               (t("dlss.go_games"), self.shell.home, "game"))
         if not rows:
             if a.dlss_scanning:
-                return self._empty(pad, y, "reading your games...", "", None)
+                return self._empty(pad, y, t("dlss.reading"), "", None)
             if not data.get("at"):
-                return self._empty(pad, y, "not checked yet", "reads which dlss each of your games ships.",
-                                   ("check my games", lambda: a.dlss_scan(), "search"))
+                return self._empty(pad, y, t("dlss.not_checked"), t("dlss.not_checked_text"),
+                                   (t("dlss.check_mine"), lambda: a.dlss_scan(), "search"))
             # 32-bit games are skipped, not read: they are not "checked"
             n = len(data.get("seen") or []) - int(data.get("x86") or 0)
             if n <= 0:
-                return self._empty(pad, y, "no 64-bit games in the library", "", None)
-            return self._empty(pad, y, f"none of the {n} game{'s' if n != 1 else ''} checked ship supported runtime "
-                                       f"files", "", None)
+                return self._empty(pad, y, t("dlss.no_64"), "", None)
+            return self._empty(pad, y, tn("dlss.none_ship", n), "", None)
         news = a.dlss_newest()
         behind = [r for r in rows if r["behind"]]
         if not news:
-            head, col = "the newest builds could not be read - versions are shown as found", T.DIM
+            head, col = t("dlss.no_newest"), T.DIM
         elif behind:
             n = len(behind)
-            head, col = f"{n} game{'s' if n != 1 else ''} have runtime updates", T.AMBER
+            head, col = tn("dlss.behind", n), T.AMBER
             if len(todo) != n:
                 held = n - len(todo)
-                head += (f"  \u00b7  {len(todo)} to update now, {held} need a look first" if todo
-                         else f"  \u00b7  {held} need a look first")
+                head += "  \u00b7  " + ((t("dlss.now", n=len(todo)) + ", ") if todo else "") + tn("dlss.look", held)
         else:
             unknown = any(e.family not in news for r in rows for e in r["entries"])
-            head, col = (("known builds are current; some families have no verified update", T.AMBER)
-                         if unknown else ("all available runtime updates are installed", T.OK))
+            head, col = (t("dlss.partly"), T.AMBER) if unknown else (t("dlss.all_current"), T.OK)
         c.create_text(pad, y, text=head, font=T.mono(10, True), fill=col, anchor="w", tags=tags)
         y += T.px(30)
         waiting = False
@@ -148,22 +158,24 @@ class DlssPage(Page):
             return y + T.px(10)
         bits = []
         news = a.dlss_newest()
-        vers = sorted({v.get("version", "") for v in news.values() if isinstance(v, dict)} - {""})
+        vers = newest_words(news)
         if vers:
-            bits.append("publisher builds: " + " / ".join(vers))
+            bits.append(t("dlss.builds", list=", ".join(vers)))
         n = len(data.get("seen") or [])
-        bits.append(f"{n} game{'s' if n != 1 else ''} checked {_ago(data.get('at'))}")
+        bits.append(tn("dlss.checked", n, ago=_ago(data.get("at"))))
         if data.get("x86"):
-            bits.append(f"{data['x86']} 32-bit game{'s' if data['x86'] != 1 else ''} skipped")
+            bits.append(tn("dlss.skipped_32", data["x86"]))
         if data.get("offline"):
-            bits.append("offline: newest from an earlier check")
+            bits.append(t("dlss.offline"))
+        elif data.get("unread"):
+            bits.append(t("dlss.unread", who=", ".join(str(x) for x in data["unread"])))
         c.create_text(pad, y, text=T.fit("  \u00b7  ".join(bits), T.mono(9), width - 2 * pad), font=T.mono(9),
                       fill=T.DIM, anchor="w", tags=tags)
         return y + T.px(40)
 
     def _progress_text(self) -> str:
         i, n, name = self.app.dlss_seen
-        return f"reading {min(i + 1, n)} of {n}" + (f"  \u00b7  {name}" if name else "")
+        return t("dlss.reading_n", i=min(i + 1, n), n=n) + (f"  \u00b7  {name}" if name else "")
 
     def progress(self) -> None:
         try:
@@ -199,7 +211,7 @@ class DlssPage(Page):
             c.create_text(pad, y + T.px(44), text=line, font=T.mono(10), fill=T.MUTED, anchor="w", tags=tags)
         if action:
             label, cmd, glyph = action
-            bw = T.width(label, T.mono(11, True)) + T.px(70)
+            bw = k.button_width(label, glyph)
             k.button(pad, y + T.px(78), bw, label, cmd, glyph=glyph, kind="primary", tags=tags)
             return y + T.px(180)
         return y + T.px(120)
@@ -212,14 +224,19 @@ class DlssPage(Page):
         folder = str(g.folder)
         entries = r["entries"]
         news = r["news"]
-        dim = bool(r["anticheat"])
+        dim = bool(r["anticheat"] or r["held"])
         top = y
         # One line per build: RE Engine keeps a second copy of each runtime
         # under _storage_, and six lines for three runtimes read as six.
         lines: dict[tuple, list] = {}
         for e in entries:
-            lines.setdefault((e.family, e.version, e.state, e.original), [e, 0])[1] += 1
-        h = max(T.px(96), T.px(52) + len(lines) * T.px(24) + T.px(10))
+            lines.setdefault((e.family, e.version, e.state, e.original, e.origin), [e, 0])[1] += 1
+        holds = bool((r["behind"] and not r["anticheat"]) or r["held"])
+        # files of ours in a game with an anti-cheat: putting its own back is
+        # the first thing to offer there, never a newer build
+        ours = bool(r["anticheat"]) and any(e.state == du.UPDATED for e in entries)
+        links = holds + bool(r["restorable"] and not ours)
+        h = max(T.px(96), T.px(52) + len(lines) * T.px(24) + T.px(10), T.px(74) + links * T.px(24))
         result = a.dlss_results.get(folder)
         if result:
             h += T.px(24) if result[0] else T.px(44)
@@ -236,7 +253,7 @@ class DlssPage(Page):
         if cov is None:
             waiting = True
         if cov and cov.get("levels"):
-            img = cov.get("dim") if dim and cov.get("dim") else cov["levels"][min(2, len(cov["levels"]) - 1)]
+            img = a.cover_shade(cov, "dim" if dim else "")
             if cov.get("kind") == "icon":
                 c.create_rectangle(tx, top + T.px(12), tx + tw, top + T.px(12) + th, fill=T.SURF2, outline=T.LINE,
                                    tags=tags)
@@ -245,14 +262,15 @@ class DlssPage(Page):
                 c.create_image(tx, top + T.px(12), image=img, anchor="nw", tags=tags)
         else:
             c.create_rectangle(tx, top + T.px(12), tx + tw, top + T.px(12) + th, fill=T.SURF2, outline=T.LINE, tags=tags)
-            letters = "".join(w[0] for w in re.split(r"[^A-Za-z0-9]+", g.name) if w)[:2].upper() or "?"
+            letters = "".join(w[0] for w in re.split(r"[^A-Za-z0-9]+", a.shown_name(g)) if w)[:2].upper() or "?"
             c.create_text(tx + tw / 2, top + T.px(12) + th / 2, text=letters, font=T.display(20),
                           fill=T.DIM, tags=tags)
         x = tx + tw + T.px(22)
         bw = T.px(170)
         room = width - pad - bw - T.px(24) - x
         # the name opens the game's own page
-        name = T.fit(g.name, T.mono(11, True), room)
+        shown = a.shown_name(g)
+        name = T.fit(shown, T.mono(11, True), room)
         ntag = k.uid("dlssname")
         colour = T.DIM if dim else T.TEXT
         nid = c.create_text(x, top + T.px(26), text=name, font=T.mono(11, True), fill=colour, anchor="w",
@@ -264,9 +282,16 @@ class DlssPage(Page):
         if r["anticheat"] and tag_room > T.px(30):
             c.create_text(mx, top + T.px(27), text=T.fit(r["anticheat"].lower(), T.mono(8), tag_room),
                           font=T.mono(8), fill=T.AMBER, anchor="w", tags=tags)
+        elif r["held"] and tag_room > T.px(30):
+            c.create_text(mx, top + T.px(27), text=T.fit(t("dlss.kept_by_you"), T.mono(8), tag_room),
+                          font=T.mono(8), fill=T.AMBER, anchor="w", tags=tags)
         elif r["running"] and tag_room > T.px(30):
-            c.create_text(mx, top + T.px(27), text=T.fit(f"running: {r['running']}", T.mono(8), tag_room),
+            c.create_text(mx, top + T.px(27), text=T.fit(t("dlss.running", exe=r["running"]), T.mono(8), tag_room),
                           font=T.mono(8), fill=T.WARN, anchor="w", tags=tags)
+        elif r["online"] and tag_room > T.px(30):
+            kind = f" ({r['online']})" if r["online"] != "online" else ""
+            c.create_text(mx, top + T.px(27), text=T.fit(t("dlss.online") + kind, T.mono(8), tag_room),
+                          font=T.mono(8), fill=T.MUTED, anchor="w", tags=tags)
         ly = top + T.px(54)
         for e, copies in lines.values():
             # an anti-cheat game is dimmed as a whole, but a file this tool already
@@ -296,31 +321,44 @@ class DlssPage(Page):
         by = top + T.px(12)
         if job:
             pct = a.dlss_pct
-            b = k.button(bx, by, bw, "working" if pct < 0 else f"{pct}%", None, glyph="refresh", kind="primary",
+            b = k.button(bx, by, bw, t("busy.working") if pct < 0 else f"{pct}%", None, glyph="refresh", kind="primary",
                          h=T.px(38), tags=tags, size=10)
             if pct >= 0:
                 b.set(progress=pct / 100)
             self._job_btn = b
+        elif ours:
+            k.button(bx, by, bw, t("btn.restore"), lambda: a.dlss_restore(g), glyph="back", kind="primary",
+                     h=T.px(38), tags=tags, size=10, enabled=free, tip=t("dlss.tip_restore_ac"))
         elif r["behind"]:
-            k.button(bx, by, bw, "update", lambda: a.dlss_update(g), glyph="warn" if dim else "download",
+            k.button(bx, by, bw, t("btn.update"), lambda: a.dlss_update(g), glyph="warn" if dim else "download",
                      kind="secondary" if dim or r["running"] else "primary", h=T.px(38), tags=tags, size=10,
                      enabled=free,
-                     tip=f"{r['anticheat']}: asks first" if dim else ("close the game first" if r["running"]
-                                                                       else ""))
+                     tip=t("dlss.tip_asks", why=r["anticheat"] or t("dlss.kept_by_you")) if dim
+                     else (t("dlss.tip_close") if r["running"] else ""))
         elif news and all(e.family in news for e in entries) and any(e.state != du.INSTALL for e in entries) \
                 and all(e.version for e in entries if e.state != du.INSTALL):
             k.glyph(bx + T.px(4), by + T.px(19), "check", T.OK, 11, anchor="w", tags=tags)
-            c.create_text(bx + T.px(28), by + T.px(19), text="newest", font=T.mono(9), fill=T.OK, anchor="w",
+            c.create_text(bx + T.px(28), by + T.px(19), text=t("page.dlss_newest"), font=T.mono(9), fill=T.OK, anchor="w",
                           tags=tags)
         elif entries and all(e.state == du.INSTALL for e in entries):
             # every runtime here is the DLSS 5 install's swap: its build is
             # chosen in the game's settings, not on this page
-            k.link(bx + T.px(4), by + T.px(19), "game settings", lambda: a.open_game(g), glyph="gear",
-                   colour=T.MUTED, tags=tags, tip="the dlss 5 install picked this build")
-        if r["restorable"] and not job:
-            k.link(bx + T.px(4), by + T.px(62), "restore original", lambda: a.dlss_restore(g) if free else None,
+            k.link(bx + T.px(4), by + T.px(19), t("dlss.game_settings"), lambda: a.open_game(g), glyph="gear",
+                   colour=T.MUTED, tags=tags, tip=t("dlss.tip_install"))
+        ly2 = by + T.px(54)
+        if holds and not job:
+            # "update all" takes every game that is behind unless it is marked
+            # here (#856). An anti-cheat game is left out already.
+            k.link(bx + T.px(4), ly2,
+                   t("dlss.allow") if r["held"] else t("dlss.keep_own"),
+                   lambda: a.dlss_toggle_hold(g) if free else None,
+                   glyph="check" if r["held"] else "hide", colour=T.MUTED if free else T.DIM, tags=tags,
+                   tip=t("dlss.tip_allow") if r["held"] else t("dlss.tip_keep_own"))
+            ly2 += T.px(24)
+        if r["restorable"] and not ours and not job:
+            k.link(bx + T.px(4), ly2, t("btn.restore"), lambda: a.dlss_restore(g) if free else None,
                    glyph="back", colour=T.MUTED if free else T.DIM, tags=tags,
-                   tip="puts the game's own files back")
+                   tip=t("dlss.tip_restore"))
         return top + h + T.px(10), waiting
 
     def _entry_line(self, e, new, x, y, room, dim, copies=1, blocked=False):
@@ -338,10 +376,10 @@ class DlssPage(Page):
         vx = x + max(T.width(label, f) for label in SHORT.values()) + T.px(22)
         if e.state == du.MISSING:
             # gone from where the game loads it; the game's own is beside that place
-            parts = [("missing", T.WARN), ("   restore original puts the game's own back", T.DIM)]
+            parts = [(t("dlss.missing"), T.WARN), ("   " + t("dlss.missing_text"), T.DIM)]
             e = None
         else:
-            ver = e.version or "no version stamp"
+            ver = e.version or t("dlss.no_stamp")
             parts = [(ver, T.DIM if dim or not e.version else T.TEXT)]
         if e is None:
             new = {}
@@ -354,21 +392,23 @@ class DlssPage(Page):
                 c.create_text(vx, y, text=text, font=f, fill=colour, anchor="w", tags=tags)
                 vx += T.width(text, f)
             return
-        if not new and e.state not in (du.MISSING, du.INSTALL):
-            parts.append(("   no verified compatible update", T.DIM))
+        if e.origin:
+            parts.append(("   " + t("dlss.from." + e.origin), T.DIM))
+        elif not new and e.state not in (du.MISSING, du.INSTALL):
+            parts.append(("   " + t("dlss.no_update"), T.DIM))
         if blocked:
-            parts.append(("   a newer build needs AMD's loader beside it; this game has none", T.DIM))
+            parts.append(("   " + t("dlss.needs_loader"), T.DIM))
         elif du.outdated(e, new):
             parts.append(("  \u2192  " + new.get("version", ""), T.DIM if dim else T.AMBER))
         if e.state == du.UPDATED:
             if e.backup is not None:
-                parts.append((f"   game's own {e.original} kept" if e.original else "   game's own kept", T.DIM))
+                parts.append(("   " + (t("dlss.own_kept_v", v=e.original) if e.original else t("dlss.own_kept")), T.DIM))
             else:
-                parts.append(("   the game's own backup is gone", T.WARN))
+                parts.append(("   " + t("dlss.backup_gone"), T.WARN))
         elif e.state == du.INSTALL:
-            parts.append(("   set by the dlss 5 install", T.DIM))
+            parts.append(("   " + t("dlss.by_install"), T.DIM))
         if copies > 1:
-            parts.append((f"   {copies} copies", T.DIM))
+            parts.append(("   " + t("dlss.copies", n=copies), T.DIM))
         for text, colour in parts:
             left = x + room - vx
             if left <= T.px(20):

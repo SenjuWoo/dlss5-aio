@@ -13,13 +13,13 @@ from dataclasses import dataclass, field
 import pathlib
 from pathlib import Path
 
-from . import emulators, log, pe
+from . import emulators, engineinfo, foldertree, log, pe, steaminfo
 
 # If a game folder contains one of these, we have already installed there.
 # Any of these next to the executable means we (or an older release of this
 # tool) have installed here. The bridge and native routes leave no feeder
 # add-on, so the manifest name is part of the check.
-MARKER_FILES = ("dlss5-feed.addon64", "dlss5-feed.addon32",
+MARKER_FILES = ("dlss5-feed.addon64", "dlss5-feed.addon32", "dlss5-feed-helper.addon64",
                 "dlss5-bridge.addon64", "dlss5-autopilot.json",
                 "dlss5kur-kurulum.json", "dlss5-installer.json")
 
@@ -83,11 +83,32 @@ XBOX_EXE_HINT = ("Windows protects this Xbox game's executable, so the tool "
                  "details (almost every Game Pass game is 64-bit) and check "
                  "the graphics API there - that guess comes from the files "
                  "beside the game, not from the game itself.")
+# The same unreadable exe outside a store folder (#897: a Game Pass library on
+# another drive). The Xbox wording would send somebody to an app that has
+# nothing to do with their game, so it says the same without it.
+EXE_PROTECTED_HINT = ("Windows does not let the tool read this game's "
+                      "executable. Choose 64-bit or 32-bit in the game's "
+                      "details and check the graphics API there - that guess "
+                      "comes from the files beside the game, not from the "
+                      "game itself.")
 # ...and in the game's settings, where the choice has already been made.
 XBOX_EXE_CHOSEN = ("Windows protects this executable: the architecture is "
-                   "the one chosen in the game's settings, and the graphics API is "
+                   "the one its Xbox package names or the one chosen in the "
+                   "game's settings, and the graphics API is "
                    "chosen there or guessed from the files beside the game - "
                    "neither is read from the game.")
+
+# A program that is no game (desktop_app). The person's own choice of an API
+# outranks it.
+DESKTOP_APP = ("This is a Windows desktop program, not a game that draws with "
+               "Direct3D, Vulkan or OpenGL itself, so DLSS 5 has nothing to work "
+               "on. If that is wrong, choose its 'graphics api' in the game's "
+               "settings.")
+
+# Seconds for the one repeat of a search that ran out of time
+RETRY_SECONDS = 30.0
+# A store's program this many times smaller than the best candidate only starts it
+STARTER_SHARE = 10
 
 # Folder names Windows keeps under its own ownership for store games. Exact
 # segment match on purpose: ModifiableWindowsApps is the one that IS meant
@@ -107,16 +128,21 @@ def is_locked_store_path(path: Path) -> bool:
     return any(p.lower() in _LOCKED_STORE_DIRS for p in parts)
 
 
-def _xbox_locked(g: "Game") -> bool:
+def _xbox_locked(g: Game) -> bool:
     """Warn about EXE protection without inferring directory write access."""
-    if g.exe is None or not is_locked_store_path(g.exe):
+    # Any folder, not only C:\XboxGames and WindowsApps: a Game Pass library
+    # on another drive has a name of the person's choosing, and its protected
+    # exe was refused as "Cannot read ... Errno 13" with no way to choose the
+    # architecture (#897).
+    if g.exe is None:
         return False
     try:
         with open(g.exe, "rb") as f:
             f.read(1)
     except PermissionError:
-        g.exe_warning = XBOX_EXE_HINT
-        log.write(f"{g.name}: {g.exe} is protected - {XBOX_EXE_HINT}")
+        g.exe_warning = (XBOX_EXE_HINT if is_locked_store_path(g.exe)
+                         else EXE_PROTECTED_HINT)
+        log.write(f"{g.name}: {g.exe} is protected - {g.exe_warning}")
         return True
     except OSError:
         return False
@@ -139,6 +165,11 @@ class Game:
     install_root: Path | None = None   # folder an earlier install wrote to
     kind: str = "game"             # "game" or "video" (a player, no depth)
     exe_warning: str = ""          # protected Xbox EXE; not a write-access verdict
+    partial: bool = False          # read under a time limit that ran out
+    appid: int = 0                 # Steam's number for it
+    # who named the exe: "" our ranking, "store", "file" (added by hand), or
+    # "hand" (picked in the game's settings: it stays)
+    exe_from: str = ""
 
     @property
     def install_dir(self) -> Path:
@@ -181,6 +212,22 @@ class Game:
         return f"{self.bitness}-bit" if self.bitness else "?"
 
 
+def _store_exe(g: Game, said) -> None:
+    """Start from the program a store names. Not when that is a launcher or
+    lies outside the game's folder: then the search alone decides."""
+    if not isinstance(said, str) or not said.lower().endswith(".exe"):
+        return
+    rel = pathlib.PureWindowsPath(said)
+    if rel.anchor or ".." in rel.parts:
+        return
+    exe = Path(g.folder, *rel.parts)
+    try:
+        if exe.is_file() and pe.looks_like_game(exe) and not pe.launcher_like(exe):
+            g.exe, g.exe_from = exe, "store"
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------- Steam
 
 def _steam_root() -> Path | None:
@@ -221,19 +268,93 @@ def _steam_libraries(root: Path) -> list[Path]:
     return libs
 
 
+def _manifest(acf: Path) -> tuple[int, str, str, bool] | None:
+    """(appid, name, folder, installed) out of an appmanifest, None when it
+    cannot be read or names no folder."""
+    try:
+        t = acf.read_text(encoding="utf8", errors="replace")
+    except OSError:
+        return None
+
+    def said(key: str) -> str:
+        m = re.search(rf'"{key}"\s*"([^"]+)"', t)
+        return m.group(1) if m else ""
+    folder, number, state = said("installdir"), said("appid"), said("StateFlags")
+    if not folder:
+        return None
+    # StateFlags carries 4 when the game is fully installed. One that is
+    # queued or still downloading has a manifest and a folder - Battlefield 6
+    # sat in the list as an empty folder with StateFlags 1042 - and there is
+    # nothing to install into until it is finished.
+    return (int(number) if number.isdigit() else 0, said("name"), folder,
+            bool(int(state) & 4) if state.isdigit() else True)
+
+
+def _steam_ids(root: Path) -> list[int]:
+    """Every app installed in any of Steam's libraries."""
+    out = []
+    for lib in _steam_libraries(root):
+        try:
+            names = os.listdir(lib / "steamapps")
+        except OSError:
+            continue
+        out += [int(m.group(1)) for m in (re.fullmatch(r"appmanifest_(\d+)\.acf", n) for n in names) if m]
+    return out
+
+
+def steam_app(g: Game) -> steaminfo.App | None:
+    """What Steam's own files on this PC say about this game: its type, what
+    it starts with, whether it is played online. None for every other game.
+
+    Reads files the first time: worker threads only."""
+    if not g.appid:
+        return None
+    root = _steam_root()
+    if root is None:
+        return None
+    return steaminfo.apps(root, [g.appid], more=lambda: _steam_ids(root)).get(g.appid)
+
+
+def _the_game(listed: list[tuple[int, str]], apps: dict) -> tuple[int, str]:
+    """Which of the apps in one folder is the game: a creation kit or a
+    server is installed into the folder of the game it belongs to."""
+    def program(entry) -> bool:
+        app = apps.get(entry[0])
+        return bool(app and app.program) or _tool_name(entry[1])
+    return min(listed, key=program, default=(0, ""))
+
+
+def _steam_id(folder: Path) -> int:
+    r"""Steam's number for a folder chosen by hand, in or below
+    <library>\steamapps\common\<game>; 0 for every other."""
+    low = [p.lower() for p in folder.parts]
+    at = next((i for i in range(len(low) - 2) if low[i:i + 2] == ["steamapps", "common"]), None)
+    root = _steam_root() if at is not None else None
+    if root is None:
+        return 0
+    try:
+        found = [_manifest(p) for p in Path(*folder.parts[:at + 1]).glob("appmanifest_*.acf")]
+    except OSError:
+        return 0
+    listed = [e[:2] for e in found if e and e[2].lower() == low[at + 2]]
+    return _the_game(listed, steaminfo.apps(root, [e[0] for e in listed], more=lambda: _steam_ids(root)))[0]
+
+
 def scan_steam() -> list[Game]:
     root = _steam_root()
     if not root:
         return []
     out: list[Game] = []
+    programs: list[str] = []
     seen: set[Path] = set()
     for lib in _steam_libraries(root):
         apps = lib / "steamapps"
         common = apps / "common"
         if not common.is_dir():
             continue
-        # appmanifest files carry the real display name
-        names: dict[str, str] = {}
+        # what is installed in each folder: (appid, name), more than one where a
+        # creation kit or a server shares the game's folder
+        listed: dict[str, list[tuple[int, str]]] = {}
         # Steam deletes a game's appmanifest when it is uninstalled and
         # leaves the folder behind - saves, shader caches, config, sometimes
         # nothing at all. On this machine that is 29 of 32 folders in one
@@ -249,23 +370,15 @@ def scan_steam() -> list[Game]:
             # One unreadable manifest used to abort the whole loop, and now
             # that the set decides what is shown, a file Steam happened to be
             # rewriting would have hidden every game after it.
-            try:
-                t = acf.read_text(encoding="utf8", errors="replace")
-            except OSError:
+            entry = _manifest(acf)
+            if entry is None:
                 continue
-            nm = re.search(r'"name"\s*"([^"]+)"', t)
-            d = re.search(r'"installdir"\s*"([^"]+)"', t)
-            # StateFlags carries 4 when the game is fully installed. One
-            # that is queued or still downloading has a manifest and a
-            # folder - Battlefield 6
-            # sat in the list as an empty folder with StateFlags 1042 - and
-            # there is nothing to install into until it is finished.
-            st = re.search(r'"StateFlags"\s*"(\d+)"', t)
-            done = bool(int(st.group(1)) & 4) if st else True
-            if d and done:
-                installed.add(d.group(1).lower())
-            if nm and d:
-                names[d.group(1).lower()] = nm.group(1)
+            appid, name, where, done = entry
+            if done:
+                installed.add(where.lower())
+            listed.setdefault(where.lower(), []).append((appid, name))
+        apps_ = steaminfo.apps(root, [appid for es in listed.values() for appid, _name in es],
+                               more=lambda: _steam_ids(root))
         try:
             folders = [p for p in common.iterdir() if p.is_dir()]
         except OSError:
@@ -285,8 +398,30 @@ def scan_steam() -> list[Game]:
             if (f.name.lower() not in installed and not _has_exe(f)
                     and not _marked(f)):
                 continue
-            out.append(Game(name=names.get(f.name.lower(), f.name), folder=f, source="Steam"))
+            g = _steam_game(f, listed.get(f.name.lower(), []), apps_)
+            if g is None:
+                programs.append(f.name)
+            else:
+                out.append(g)
+    if programs:
+        log.write(f"scan Steam: left out as tools or programs by Steam's own list: {', '.join(programs)}")
     return out
+
+
+def _steam_game(folder: Path, listed: list[tuple[int, str]], apps: dict) -> Game | None:
+    """The game in one of Steam's folders, None when Steam says it is none."""
+    appid, name = _the_game(listed, apps)
+    app = apps.get(appid)
+    # an install of ours is beside the program, which can sit in a subfolder
+    if app and app.program and not any(map(_marked, [folder, *(Path(folder, e.exe).parent for e in app.launch)])) \
+            and not any(emulators.profile_for(Path(e.exe)) for e in app.launch):
+        return None
+    if app and (not name or name == f"appid_{appid}"):
+        name = app.name             # Steam had not fetched the title yet
+    g = Game(name=name or folder.name, folder=folder, source="Steam", appid=appid)
+    if app:
+        _store_exe(g, app.starts)
+    return g
 
 
 def _has_exe(folder: Path, limit: int = 400) -> bool:
@@ -305,7 +440,8 @@ def _has_exe(folder: Path, limit: int = 400) -> bool:
 
 # ---------------------------------------------------------------- Epic
 
-def scan_epic() -> list[Game]:
+def _scan_epic_items() -> list[Game]:
+    """The classic launcher's .item manifests."""
     man = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / \
         "Epic" / "EpicGamesLauncher" / "Data" / "Manifests"
     if not man.is_dir():
@@ -327,13 +463,65 @@ def scan_epic() -> list[Game]:
             continue
         g = Game(name=d.get("DisplayName") or Path(loc).name,
                  folder=Path(loc), source="Epic")
-        launch = d.get("LaunchExecutable")
-        if launch:
-            cand = Path(loc) / launch
-            if cand.is_file():
-                g.exe = cand
+        _store_exe(g, d.get("LaunchExecutable"))
         out.append(g)
     return out
+
+
+# The new Epic Games Launcher ("Early Preview", 0.115, from October 2026) is
+# installed per user and moves the games to %USERPROFILE%\Epic Games. It
+# writes no .item manifests at all: every Epic game vanished from the
+# library without an error (BoilR #641, steam-epic-games #26,
+# Optiscaler-Client #134 - added there in 1.0.9). Its install list is
+# %LOCALAPPDATA%\com.epicgames.eglv2\installations.jsonl, an append-only
+# log: a header line, then one line per state change of an install. The
+# last line of an installationId is its current state; an install still
+# running has complete:false. There is no display name in it.
+EGLV2_DIR = "com.epicgames.eglv2"
+
+
+def _scan_eglv2() -> list[Game]:
+    """The new launcher's installations.jsonl."""
+    la = os.environ.get("LOCALAPPDATA")
+    if not la:
+        return []
+    p = Path(la) / EGLV2_DIR / "installations.jsonl"
+    if not p.is_file():
+        return []
+    try:
+        text = p.read_text(encoding="utf8", errors="replace")
+    except OSError:
+        return []
+    latest: dict[str, dict] = {}
+    for line in text.splitlines():
+        # A preview format, written by another program: a line that does
+        # not parse is skipped, never the whole list.
+        try:
+            d = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        iid, loc = d.get("installationId"), d.get("dir")
+        if not isinstance(iid, str) or not isinstance(loc, str):
+            continue                    # the header line, or an unknown record
+        latest[iid] = d
+    out: list[Game] = []
+    for d in latest.values():
+        if d.get("complete") is not True:
+            continue
+        loc = d["dir"]
+        if not os.path.isabs(loc) or not Path(loc).is_dir():
+            continue
+        g = Game(name=Path(loc).name, folder=Path(loc), source="Epic")
+        _store_exe(g, d.get("launchExecutable"))
+        out.append(g)
+    return out
+
+
+def scan_epic() -> list[Game]:
+    """Epic's installed games: the classic launcher, then the new one."""
+    return _scan_epic_items() + _scan_eglv2()
 
 
 # ---------------------------------------------------------------- GOG
@@ -449,9 +637,10 @@ def scan_ubisoft() -> list[Game]:
     return out
 
 
-def scan_battlenet() -> list[Game]:
-    """Battle.net titles, from their uninstall entries."""
-    out: list[Game] = []
+def _uninstall_entries(wanted) -> list[tuple[str, Path]]:
+    """(name, folder) of the programs in Windows' uninstall list whose key,
+    in lower case, `wanted` accepts."""
+    out: list[tuple[str, Path]] = []
     try:
         import winreg
     except ImportError:
@@ -467,20 +656,33 @@ def scan_battlenet() -> list[Game]:
                     except OSError:
                         break
                     i += 1
-                    if "battle.net" not in sub.lower():
+                    if not wanted(sub.lower()):
                         continue
                     try:
                         with winreg.OpenKey(root, sub) as k:
                             loc = Path(winreg.QueryValueEx(k, "InstallLocation")[0])
                             nm = winreg.QueryValueEx(k, "DisplayName")[0]
-                            if loc.is_dir():
-                                out.append(Game(name=nm, folder=loc,
-                                                source="Battle.net"))
+                            if loc.is_absolute() and loc.is_dir():      # some entries leave it empty
+                                out.append((str(nm).strip(), loc))
                     except (OSError, ValueError):
                         continue
         except OSError:
             continue
     return out
+
+
+def scan_battlenet() -> list[Game]:
+    """Battle.net titles, from their uninstall entries."""
+    return [Game(name=nm, folder=loc, source="Battle.net")
+            for nm, loc in _uninstall_entries(lambda sub: "battle.net" in sub)]
+
+
+def scan_riot() -> list[Game]:
+    """Riot's games, from their uninstall entries: "Riot Game
+    league_of_legends.live". Its client has one of the same kind."""
+    return [Game(name=nm, folder=loc, source="Riot")
+            for nm, loc in _uninstall_entries(
+                lambda sub: sub.startswith("riot game ") and "riot_client" not in sub)]
 
 
 # Folders the Xbox app keeps beside the games. GameSave holds cloud saves in
@@ -511,9 +713,14 @@ def scan_xbox() -> list[Game]:
                     continue
                 # XboxGames puts the real files one level down, in Content.
                 inner = f / "Content"
-                out.append(Game(name=f.name,
-                                folder=inner if inner.is_dir() else f,
-                                source="Xbox"))
+                g = Game(name=f.name, folder=inner if inner.is_dir() else f, source="Xbox")
+                package = engineinfo.xbox_package(g.folder)
+                if package:
+                    if package.addon and not _marked(g.folder):
+                        continue            # an expansion: files for another game
+                    g.name = package.title or g.name
+                    _store_exe(g, package.exe)
+                out.append(g)
         except OSError:
             continue
     return out
@@ -631,7 +838,9 @@ def is_removable(root: Path) -> bool:
 # "Engine" can be a real game's own folder, and walking past them would
 # have named a Steam title "common".
 GENERIC_DIRS = {"bin", "bin64", "binaries", "win64", "win32", "x64", "x86",
-                "retail", "shipping", "release", "system", "exe", "executable"}
+                "retail", "shipping", "release", "system", "exe", "executable",
+                # #1038: Resident Evil 4 keeps bio4.exe in Bin32
+                "bin32", "x86_64", "bin_x64", "bin_x86"}
 
 
 def display_name(folder: Path) -> str:
@@ -717,13 +926,15 @@ def adopt_previous_install(g: Game) -> None:
     uninstall button stayed greyed out and the files stayed on disk. Reported
     as "uninstall does not work".
 
-    So look for our record in every candidate executable's folder. When one is
-    found, adopt that folder - and the executable the manifest names, so the
-    architecture and api shown describe the game that was actually patched.
+    So look for our record in every candidate executable's folder, and beside
+    the programs that no longer count as candidates: an older version may have
+    installed there. When one is found, adopt that folder - and the executable
+    the manifest names, so the architecture and api shown describe the game
+    that was actually patched.
     """
     here = g.exe.parent if g.exe else None
     dirs: list[Path] = []
-    for d in ([here] if here else []) + [g.folder] + [c.parent for c in g.candidates]:
+    for d in ([here] if here else []) + [g.folder] + [c.parent for c in [*g.candidates, *pe.left_out(g.folder)]]:
         if d is not None and d not in dirs:
             dirs.append(d)
     for d in dirs:
@@ -744,6 +955,24 @@ def adopt_previous_install(g: Game) -> None:
         return
 
 
+def _starter(g: Game, top: Path) -> bool:
+    """Is the program a store names only what starts `top`, the best candidate?
+
+    PlayGTAV.exe, a bootstrapper, an updater: a fraction of the game's size,
+    a launcher by name, or in front of an Unreal build that is marked as one.
+    """
+    if not pe.looks_like_game(top) or pe.launcher_like(top):
+        return False
+    if pe.launcher_like(g.exe) or not pe.looks_like_game(g.exe):
+        return True
+    if top.stem.lower().endswith("-shipping") and not g.exe.stem.lower().endswith("-shipping"):
+        return True
+    try:
+        return g.exe.stat().st_size * STARTER_SHARE < top.stat().st_size
+    except OSError:
+        return False
+
+
 def _prefer_real_exe(g: Game) -> None:
     r"""A store's launch executable is often a stub that starts the real one.
 
@@ -751,18 +980,20 @@ def _prefer_real_exe(g: Game) -> None:
     Snowfall\Binaries\Win64\GWT.exe. Files placed beside the stub are never
     loaded, and the install "does nothing". When the ranked candidates put an
     executable under a Binaries folder first and the store's pick is not in
-    one, the ranking wins.
+    one, the ranking wins. It wins too over a store's pick that is a starter
+    by itself (Fortnite's sits in the Binaries folder beside the game). What
+    was picked in the game's settings stays.
     """
-    if not g.exe or not g.candidates:
+    if not g.exe or not g.candidates or g.exe_from == "hand":
         return
     top = g.candidates[0]
     if top == g.exe:
         return
     in_bin = lambda p: any(part.lower() == "binaries" for part in p.parts)
-    if in_bin(top) and not in_bin(g.exe):
+    if (in_bin(top) and not in_bin(g.exe)) or (g.exe_from == "store" and _starter(g, top)):
         log.write(f"{g.name}: the store names {g.exe.name} but the game runs "
                   f"from {top.relative_to(g.folder)} - using that")
-        g.exe = top
+        g.exe, g.exe_from = top, ""
 
 
 APIS = ("DX8", "DX9", "DX10", "DX11", "DX12", "Vulkan", "OpenGL")
@@ -799,6 +1030,20 @@ def bitness_override(folder: Path) -> int | None:
         return None
 
 
+def protected_bitness(folder: Path) -> int | None:
+    """Architecture of a program Windows will not let us read: the one chosen
+    by hand, else the one its Xbox package names, None when neither says."""
+    chosen = bitness_override(folder)
+    if chosen:
+        return chosen
+    # an exe added by hand can sit a few folders below the package's files
+    for d in (folder, *folder.parents[:3]):
+        package = engineinfo.xbox_package(d)
+        if package:
+            return package.bitness
+    return None
+
+
 def set_bitness_override(folder: Path, bitness: int | None) -> None:
     """Remember an explicit architecture; None restores automatic detection."""
     if bitness is not None and (type(bitness) is not int or bitness not in (32, 64)):
@@ -829,6 +1074,41 @@ def emu_api(g: Game, api: str, why: str) -> tuple[str, str]:
     return api, why
 
 
+def detected_api(g: Game) -> tuple[str, str]:
+    """(api, why) when nobody set it by hand: what Steam's default start asks
+    for by its arguments (Severed Steel: -d3d12), else what the files say."""
+    app = steam_app(g)
+    if app:
+        # a program picked by hand counts only when Steam starts that very one
+        only = ""
+        if g.exe_from == "hand":
+            only = str(g.exe.relative_to(g.folder) if g.exe.is_relative_to(g.folder) else g.exe)
+        asked = steaminfo.api_of(app, only)
+        if asked:
+            return asked, "asked for by the arguments Steam starts it with"
+    return pe.detect_api(g.exe)
+
+
+# A drawing library beside a .NET program: it may be a game after all.
+_DRAWS = re.compile(r"^(monogame|fna|microsoft\.xna|sharpdx|opentk|slimdx|silk\.net|veldrid|vortice|stride|"
+                    r"evergine|sdl[23]|raylib|c?sfml|glfw|godot|unityplayer|vulkan)", re.I)
+
+
+def desktop_app(exe: Path) -> bool:
+    """A .NET program built on Windows' desktop toolkit (WPF, Windows Forms)
+    with no library beside it that draws for a game: a desktop pet, a tool."""
+    config, deps = (exe.with_name(exe.stem + end) for end in (".runtimeconfig.json", ".deps.json"))
+    try:
+        if not config.is_file() or "Microsoft.WindowsDesktop.App" not in config.read_text("utf8", "replace")[:65536]:
+            return False
+        names = os.listdir(exe.parent)
+        if deps.is_file():
+            names += json.loads(deps.read_text("utf8", "replace")).get("libraries") or {}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return False                # cannot tell: a game
+    return not any(_DRAWS.match(n) for n in names)
+
+
 def enrich(g: Game, chosen: bool = False) -> Game:
     """Pick the executable and detect its architecture / graphics API.
 
@@ -839,28 +1119,46 @@ def enrich(g: Game, chosen: bool = False) -> Game:
     """
     if chosen:
         g.install_root = None
+        g.exe_from = "hand"
+    # The last search ran out of time: once more, alone, with more of it. The
+    # answer then stands, cut short or not, until the folder changes.
+    again = g.partial and not chosen
+    if again:
+        g.partial = False
     g.error = g.exe_warning = ""
     g.bitness = None
     g.api, g.api_why, g.api_detected = "?", "", ""
     try:
-        if g.exe is None or not g.exe.is_file():
-            cands = pe.find_game_exes(g.folder)
-            if not cands:
-                g.error = "no executable found"
+        there = g.exe if g.exe is not None and g.exe.is_file() else None
+        if again or there is None or not g.candidates:
+            found = pe.find_game_exes(g.folder, seconds=RETRY_SECONDS) if again else pe.find_game_exes(g.folder)
+            if not again:
+                g.partial = pe.cut_short(g.folder)
+            if not found and there is None:
+                g.error = pe.why_no_exe(g.folder) or "no executable found"
                 adopt_previous_install(g)
-                return g
-            g.candidates = cands
-            g.exe = cands[0]
-        elif not g.candidates:
-            g.candidates = pe.find_game_exes(g.folder) or [g.exe]
+                if g.exe is None:
+                    # Reported as "sometimes it does not see my games". A folder
+                    # with no executable we recognise is dropped from the list
+                    # entirely, and without saying which one it looked random.
+                    log.write(f"{g.name} will not be listed: {g.error} under {g.folder}", "warn")
+                    return g
+                # an install of ours stands beside it: shown, so that it can be taken out
+                found, g.error = [g.exe], ""
+            g.candidates = found or [there]
+            if there is None or (again and not g.exe_from):
+                g.exe, g.exe_from = g.candidates[0], ""
+            else:
+                # as the disk spells it, not as a store does
+                g.exe = next((c for c in g.candidates if c == there), there)
         if not chosen:
             _prefer_real_exe(g)
             adopt_previous_install(g)
         if _xbox_locked(g):
-            g.bitness = bitness_override(g.folder)
+            g.bitness = protected_bitness(g.folder)
         else:
             g.bitness = pe.exe_bitness(g.exe)
-        g.api, g.api_why = pe.detect_api(g.exe)
+        g.api, g.api_why = detected_api(g)
         g.api_detected = g.api
         forced = api_override(g.folder)
         if forced:
@@ -875,32 +1173,43 @@ def enrich(g: Game, chosen: bool = False) -> Game:
                     g.name = f"{prof.name} ({prof.system})"
         if not forced:
             g.api, g.api_why = emu_api(g, g.api, g.api_why)
+            # a renderer in its files outweighs the toolkit it opens its windows with
+            if g.emu is None and g.api == "Unknown" and desktop_app(g.exe) and not g.installed:
+                g.error = DESKTOP_APP
     except pe.PEError as e:
         g.error = str(e)
         log.write(f"could not read {g.name}: {e}", "warn")
     except Exception as e:
         g.error = f"unreadable: {e}"
         log.write(f"could not read {g.name} ({g.folder}): {e}", "warn")
-    if g.exe is None:
-        # Reported as "sometimes it does not see my games". A folder with no
-        # executable we recognise is dropped from the list entirely, and until
-        # now without saying which one, so it looked random.
-        log.write(f"no executable under {g.folder} - {g.name} will not be "
-                  f"listed", "warn")
     return g
+
+
+def workers(games: list[Game]) -> int:
+    """How many games to read at a time: four, and two when a hard disk is
+    among their drives - its head can only be in one place."""
+    return 2 if any(emulators.spins(d) for d in {g.folder.drive for g in games}) else 4
+
+
+def _timed_enrich(g: Game) -> None:
+    started = time.monotonic()
+    enrich(g)
+    if time.monotonic() - started >= 1:
+        log.write(f"inspected {g.name} in {time.monotonic() - started:.1f}s")
 
 
 def scan_all(progress=None) -> list[Game]:
     """Scan every source, resolve executables, sort by name."""
-    games = list_games(progress)
-    total = len(games)
-    for i, g in enumerate(games, 1):
-        if progress:
-            progress(f"Inspecting games... {i}/{total}: {g.name}")
-        started = time.monotonic()
-        enrich(g)
-        if time.monotonic() - started >= 1:
-            log.write(f"inspected {g.name} in {time.monotonic() - started:.1f}s")
+    from concurrent.futures import ThreadPoolExecutor
+    with foldertree.shared():
+        games = list_games(progress)
+        total = len(games)
+        with ThreadPoolExecutor(workers(games), thread_name_prefix="scan") as pool:
+            jobs = [pool.submit(_timed_enrich, g) for g in games]
+            for i, (g, job) in enumerate(zip(games, jobs, strict=True), 1):
+                if progress:
+                    progress(f"Inspecting games... {i}/{total}: {g.name}")
+                job.result()
     games = same_exe_once(games)
     games.sort(key=lambda g: g.name.lower())
     return games
@@ -980,7 +1289,7 @@ def list_games(progress=None, emulators: bool = True) -> list[Game]:
     sources_ = [("Steam", scan_steam), ("Epic", scan_epic),
                 ("GOG", scan_gog), ("EA", scan_ea),
                 ("Ubisoft", scan_ubisoft), ("Battle.net", scan_battlenet),
-                ("Rockstar", scan_rockstar), ("Amazon", scan_amazon),
+                ("Rockstar", scan_rockstar), ("Riot", scan_riot), ("Amazon", scan_amazon),
                 ("itch", scan_itch), ("Heroic", scan_heroic),
                 ("Xbox", scan_xbox), ("Folders", scan_folders)]
     if emulators:
@@ -1040,7 +1349,22 @@ _ENGINE = re.compile(r"^(ue[45]\d*|unrealengine\d*)$")
 NON_GAME_PARTS = ("dedicatedserver", "creationkit", "modkit", "sdk")
 
 
-def is_non_game(g: "Game") -> bool:
+def _tool_name(raw) -> bool:
+    """Does this name say tool, runtime or utility?"""
+    n = re.sub(r"[^a-z0-9]", "", str(raw).lower())
+    if not n:
+        return False
+    if (n in NON_GAME_NAMES or n.startswith(NON_GAME_PREFIXES) or _PROTON.match(n)
+            or _ENGINE.match(n)):
+        return True
+    # "sdk" inside a word (a game called "Sdkfoo") is not a tool; as the whole
+    # name or as its own word at the end ("Source SDK", "Creation Kit") it is
+    tokens = re.findall(r"[a-z0-9]+", str(raw).lower())
+    return bool(tokens) and (tokens[-1] == "sdk" or "".join(tokens[-2:]) in NON_GAME_PARTS
+                             or "".join(tokens) in NON_GAME_PARTS)
+
+
+def is_non_game(g: Game) -> bool:
     """A tool, runtime or utility a store lists next to the games.
 
     Never true for a folder this tool has installed into: that entry has to
@@ -1051,20 +1375,7 @@ def is_non_game(g: "Game") -> bool:
             return False
     except Exception:
         pass
-    for raw in (g.name, getattr(g.folder, "name", "")):
-        n = re.sub(r"[^a-z0-9]", "", str(raw).lower())
-        if not n:
-            continue
-        if (n in NON_GAME_NAMES or n.startswith(NON_GAME_PREFIXES) or _PROTON.match(n)
-                or _ENGINE.match(n)):
-            return True
-        # "sdk" inside a word (a game called "Sdkfoo") is not a tool; as the whole
-        # name or as its own word at the end ("Source SDK", "Creation Kit") it is
-        tokens = re.findall(r"[a-z0-9]+", str(raw).lower())
-        if tokens and (tokens[-1] == "sdk" or "".join(tokens[-2:]) in NON_GAME_PARTS
-                       or "".join(tokens) in NON_GAME_PARTS):
-            return True
-    return False
+    return _tool_name(g.name) or _tool_name(getattr(g.folder, "name", ""))
 
 
 def same_exe_once(games: list) -> list:
@@ -1115,7 +1426,11 @@ def manual(path: Path) -> Game:
     path = Path(path)
     if path.is_file():
         g = Game(name=display_name(path.parent), folder=path.parent, exe=path,
-                 source="Manual")
+                 source="Manual", exe_from="file")
     else:
         g = Game(name=display_name(path), folder=path, source="Manual")
+    g.appid = _steam_id(g.folder)
+    app = steam_app(g)
+    if app and g.exe is None:
+        _store_exe(g, app.starts)
     return enrich(g)

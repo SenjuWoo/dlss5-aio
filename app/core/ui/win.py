@@ -21,11 +21,16 @@ def dpi_aware() -> None:
         pass
 
 
-def apply_scale(root) -> None:
+def window_dpi(root) -> int:
+    """The scale of the monitor the window is on, 96 for 100%."""
     try:
-        dpi = ctypes.windll.user32.GetDpiForWindow(root.winfo_id()) or 96
+        return ctypes.windll.user32.GetDpiForWindow(root.winfo_id()) or 96
     except Exception:
-        dpi = 96
+        return 96
+
+
+def apply_scale(root) -> None:
+    dpi = window_dpi(root)
     root.tk.call("tk", "scaling", dpi / 72.0)
     T.set_scale(dpi)
 

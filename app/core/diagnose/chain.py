@@ -7,12 +7,8 @@ replayed against all 96 saved reports.
 Part of core/diagnose; see __init__.py.
 """
 from __future__ import annotations
-import itertools
-import json
 import os
 import re
-import time
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -30,6 +26,46 @@ from .body import *  # noqa: F401,F403
 __all__ = [
     "_explain_no_log", "analyse"
 ]
+
+# installer.install's refusal of a build the card has no code for
+# (gpu.check), lower case.
+_CARD_REFUSAL = "will not run on your card"
+# This tool's own add-on: never "another add-on" beside ours (#1104).
+_PROBE_NAME = "dlss5-probe"
+
+def _other_standalone(install_dir: Path) -> list[str]:
+    """Every other folder this tool installed the standalone route into.
+
+    Its log is one file in %LOCALAPPDATA% for all of them, so it is only
+    evidence about this folder when there is no other (the replay patches
+    this: the reporter's PC is not the one replaying)."""
+    from .. import prefs as _prefs
+    here = os.path.normcase(str(install_dir))
+    out = []
+    try:
+        for d in _prefs.installs():
+            if os.path.normcase(str(d)) != here and \
+                    str((_manifest(Path(d)) or {}).get("path") or "") == "standalone":
+                out.append(str(d))
+    except Exception:
+        return ["?"]
+    return out
+
+
+def _standalone_ran_here(install_dir: Path, since: float) -> bool:
+    """The standalone add-on's own log holds a session after this install,
+    and no other folder could have written it."""
+    sa = model.STANDALONE_LOG
+    try:
+        if not (since and sa.is_file() and _fresh(sa, since)):
+            return False
+    except OSError:
+        return False
+    if _other_standalone(install_dir):
+        return False
+    return _STANDALONE_SESSION in _tail(sa, TAIL_STANDALONE) \
+        or "contract ready:" in _tail(sa, TAIL_STANDALONE)
+
 
 def _explain_no_log(install_dir: Path, man: dict, rep: Report,
                     stale_reshade: bool) -> Report:
@@ -176,6 +212,29 @@ def _explain_no_log(install_dir: Path, man: dict, rep: Report,
         from .. import wincrash as _wc
         exe_name = str(man.get("exe") or "")
         flags = _wc.start_flags(install_dir / exe_name) if exe_name else ""
+        # ...and none of that is the reason once a ReShade layer is on the
+        # machine's list, which an elevated process does read (2.0.9, #562):
+        # blaming the start then repeats advice that was already followed.
+        try:
+            from .. import vulkan as _vk2
+            _reaches = bool(_vk2.reaches_elevated(bits == 64))
+        except Exception:
+            _reaches = False
+        if _reaches:
+            rep.add(BAD, "DXVK ran, and ReShade did not.",
+                    f"{dxvk_logs[0]} was written since the install, so the "
+                    f"{app} was started and DXVK loaded - but ReShade writes "
+                    f"ReShade.log the moment it loads, and there is none. A "
+                    f"ReShade layer the {app} can load is registered for "
+                    f"this user and on the machine's list, the one a program "
+                    f"started as administrator reads, so how the {app} is "
+                    f"started is unlikely to be the reason. Press 'report a bug' under "
+                    f"help: a {bits}-bit layer that is registered in both "
+                    f"places and does not load is worth knowing about.")
+            rep.verdict = ("DXVK ran and ReShade did not, with ReShade's "
+                           "layer registered for elevated programs too - "
+                           "report it.")
+            return rep
         if _wc.runs_as_admin(flags):
             rep.add(BAD, f"{exe_name} is set to run as administrator "
                          f"({flags}).",
@@ -186,7 +245,11 @@ def _explain_no_log(install_dir: Path, man: dict, rep: Report,
                     f"which is where ReShade's layer is. Right-click "
                     f"{exe_name} -> Properties -> Compatibility, untick 'Run "
                     f"this program as an administrator' (also under 'Change "
-                    f"settings for all users'), then start the {app} again.")
+                    f"settings for all users'), then start the {app} again. "
+                    f"Or leave it ticked, start this tool as administrator "
+                    f"and install again: the layer then goes on the "
+                    f"machine's list as well, which an elevated program "
+                    f"does read.")
             rep.verdict = (f"{exe_name} runs as administrator, so ReShade's "
                            f"Vulkan layer is skipped - untick 'Run as "
                            f"administrator' on the exe.")
@@ -204,11 +267,35 @@ def _explain_no_log(install_dir: Path, man: dict, rep: Report,
                 + f". An elevated process does not get the Vulkan layers "
                 f"registered per user, which is where ReShade's is. Start "
                 f"the {app} the way you normally do, not as administrator. "
+                f"When that is not on offer - the {app} asks for "
+                f"administrator rights itself, or Windows runs with UAC off "
+                f"and starts everything that way - install again with "
+                f"this tool running as administrator: it then puts the "
+                f"layer on the machine's list too, the one an elevated "
+                f"program does read. "
                 f"If there is still no ReShade.log, say so in an issue with "
                 f"this report - a {bits}-bit layer that registers and does "
                 f"not load is worth knowing about.")
         rep.verdict = (f"DXVK ran and ReShade did not - if anything starts "
-                       f"the {app} as administrator, start it normally.")
+                       f"the {app} as administrator, start it normally, or "
+                       f"install again with this tool run as administrator.")
+        return rep
+
+    # VR headset mode (#81): no proxy DLL, ReShade only through its OpenXR
+    # layer, so a run on the monitor loads nothing and writes no log. "The
+    # proxy name or the executable" would send the person the wrong way.
+    if man.get("vr_headset") and man.get("vr") and not proxy:
+        rep.add(INFO, "VR headset mode is on: ReShade loads only through its "
+                      "OpenXR layer, in the headset.",
+                f"This install put no proxy DLL beside the {app}, so the "
+                f"window on the monitor never gets ReShade and a run there "
+                f"writes no ReShade.log. Through ReShade's OpenXR layer the "
+                f"DLSS 5 pass does not run on the headset's picture either "
+                f"(the foveated route has its own headset support). To see DLSS 5 on "
+                f"the monitor, untick 'headset mode (no proxy DLL)' and "
+                f"install again.")
+        rep.verdict = ("VR headset mode is on - the picture on the monitor "
+                       "is not where ReShade runs.")
         return rep
 
     # Did the game itself run? Its own files answer that, and the answer
@@ -233,7 +320,7 @@ def _explain_no_log(install_dir: Path, man: dict, rep: Report,
         # started SINCE the install" is a sentence this cannot support: a
         # log from a run before the install and no log at all read the
         # same. Say only what is true - there is no log.
-        rep.add(WARN, f"Nothing has loaded ReShade in this folder.",
+        rep.add(WARN, "Nothing has loaded ReShade in this folder.",
                 "ReShade writes ReShade.log the moment it loads, and there is "
                 "none here. With the install record gone there is no install "
                 "time to measure against either, so this cannot tell an "
@@ -324,9 +411,9 @@ def _explain_no_log(install_dir: Path, man: dict, rep: Report,
                    f"This route does not offer the proxy name on the page; "
                    f"if the {app} starts with nothing else in the folder, "
                    f"say so in an issue with this report."))
-    rep.verdict = (f"It looks as though it ran and nothing this install "
-                   f"wrote was loaded - most likely the proxy name or the "
-                   f"executable."
+    rep.verdict = ("It looks as though it ran and nothing this install "
+                   "wrote was loaded - most likely the proxy name or the "
+                   "executable."
                    if _ran_what else
                    f"No install record here and no ReShade.log - install "
                    f"again, then run the {app} once."
@@ -339,6 +426,29 @@ def _explain_no_log(install_dir: Path, man: dict, rep: Report,
     # written, and the answer told the person to run the game once).
     rep.never_ran = True
     return rep
+
+
+# Names our own add-ons and their helpers write in brackets in ReShade.log.
+_OUR_VOICES = ("dlss 5 neural rendering", "dlss5 nr pre-upscale", "renodx",
+               "mfg unlock", "dlss 5 feed", "bridge", "neural-upstream")
+
+
+_BAD_ALLOC = re.compile(r"std::bad_alloc|bad allocation")
+
+
+def _addon_voices(rtext: str, route: str = "") -> list[str]:
+    """Add-ons that wrote "| WARN | [Name] ..." lines and are not ours."""
+    out: list[str] = []
+    for m in re.finditer(r"\| (?:INFO|WARN|ERROR|DEBUG) *\| \[([^\]\n]{2,60})\] ",
+                         rtext or ""):
+        name = m.group(1).strip()
+        low = name.lower()
+        if any(o in low for o in _OUR_VOICES) or _standalone_named(name) \
+                or (route == "uplift" and low == "uplift") \
+                or _upstream_named(name) or name in out:
+            continue
+        out.append(name)
+    return out
 
 
 def _foreign_reshade(install_dir: Path, since: float, rep: Report,
@@ -366,7 +476,7 @@ def _foreign_reshade(install_dir: Path, since: float, rep: Report,
     # it is, so it is named for what it is; only the install record's
     # "replaced a previous" note says it was this tool's (gate 2.0.5).
     ours = [n for n in hooks if any(_route_owns(n, r) for r in (
-        "feeder", "bridge", "native", "renodx", "upstream", "standalone"))]
+        "feeder", "bridge", "native", "renodx", "upstream", "standalone", "uplift"))]
     theirs = [n for n in hooks if n not in ours]
     foreign[:] = theirs
     if theirs:
@@ -389,8 +499,8 @@ def _foreign_reshade(install_dir: Path, since: float, rep: Report,
                    if len(ours) == 1 else "add-ons this tool installs")
         rep.add(BAD, f"A ReShade with {_called} is still loading in this "
                      "game: " + ", ".join(ours),
-                (f"renodx-dlss5 is the add-on this tool's ReShade routes "
-                 f"install, and other DLSS 5 tools ship it too" if _renodx else
+                ("renodx-dlss5 is the add-on this tool's ReShade routes "
+                 "install, and other DLSS 5 tools ship it too" if _renodx else
                  f"{', '.join(ours)} {'is' if len(ours) == 1 else 'are'} what "
                  f"this tool's ReShade routes "
                  f"install")
@@ -412,6 +522,56 @@ def _foreign_reshade(install_dir: Path, since: float, rep: Report,
                            f"ReShade out, then install again.")
 
 
+def _feed_dial(man) -> str:
+    """Where a feeder install's work area can be lowered. "control" when the
+    game's settings show it (64-bit D3D11, no DXVK, no helper process);
+    "file" on 32-bit D3D11, where the feeder reads work_resolution from
+    dlss5-feed.cfg but the settings do not offer it; "" where the feeder
+    runs at full size whatever the file says (D3D12, D3D10, D3D9, Vulkan,
+    OpenGL, DXVK, the helper)."""
+    m = man or {}
+    if (str(m.get("api") or "").upper() != "DX11" or m.get("dxvk")
+            or m.get("feed_helper")):
+        return ""
+    if m.get("bitness") == 64:
+        return "control"
+    if m.get("bitness") == 32:
+        return "file"
+    return ""
+
+
+def _drive(p: str) -> str:
+    d = os.path.splitroot(p)[0]
+    return d.upper() if len(d) == 2 and d[1] == ":" and d[0].isascii() else d
+
+
+def _full_drives(install_dir: Path) -> str:
+    """The drives a full-disk install needs space on, named: the game's and
+    the one %LOCALAPPDATA% (the tool's download cache) is on."""
+    gd = _drive(str(install_dir))
+    ld = _drive(os.environ.get("LOCALAPPDATA") or "")
+    if not gd:
+        return ("the game's drive" + (f" and on {ld} (where %LOCALAPPDATA% is)" if ld
+                                      else " and on the one %LOCALAPPDATA% is on"))
+    if not ld or ld == gd:
+        return f"drive {gd}"
+    return f"drive {gd} (the game's) and on drive {ld} (where %LOCALAPPDATA% is)"
+
+
+def _feed_crash_tries(dial: str) -> str:
+    """What a feeder crash can be tried with, naming only what this game has."""
+    build = ("another 'feeder build' from the list ('newest release' is "
+             "the long-tested 32-bit path)")
+    if dial == "control":
+        return (" Two things to try in the game's settings: " + build
+                + ", and a lower 'work area'.")
+    if dial == "file":
+        return (" Two things to try: " + build + " in the game's settings, "
+                "and a lower work_resolution (50-100) in dlss5-feed.cfg "
+                "beside the game.")
+    return " One thing to try in the game's settings: " + build + "."
+
+
 def analyse(install_dir: Path, last_error: str = "") -> Report:
     """Read whatever logs apply to this install and explain the outcome.
 
@@ -424,8 +584,17 @@ def analyse(install_dir: Path, last_error: str = "") -> Report:
     # of the dozen returns below produced it (#250) - so it is applied here,
     # once, rather than beside each of them.
     foreign: list[str] = []
-    return _name_foreign_hooks(_analyse(install_dir, last_error, foreign),
-                               foreign)
+    rep = _name_foreign_hooks(_analyse(install_dir, last_error, foreign),
+                              foreign)
+    # Stacked on the game's own DLSS 5, or on CheekyFoveatedDLSS's NR: the
+    # same rule, said in the verdict (Dalga G).
+    _name_stacked_nr(rep, Path(install_dir))
+    _probe_findings(rep, Path(install_dir))
+    return rep
+
+
+_INVALID_REDIST = re.compile(
+    r"D3D12CreateDevice failed (?:with error code )?0x887e0003", re.I)
 
 
 def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
@@ -492,13 +661,36 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                      if rolled else
                      "Whatever had not been written yet is missing, which is "
                      "why files are listed as gone. ")
-                    + "Free up a few hundred MB "
-                    "on the game's drive and on the one %LOCALAPPDATA% is on, "
+                    + "Free up space on " + _full_drives(install_dir)
+                    + " - a few hundred MB for most installs, "
+                    "about 2 GB and 3 GB for wilsjo2's OptiScaler build - "
                     "then install again.")
             rep.verdict = "The drive was full - free up space and install again."
             return rep
         stopped = next((n[len(_net.STOP_NOTE):] for n in (man.get("notes") or [])
                         if isinstance(n, str) and n.startswith(_net.STOP_NOTE)), "")
+        # The build picked does not run on this card (#1088): installing again
+        # is refused the same way. The note says it from 2.0.x on; the
+        # install's own traceback says it for a record without the note.
+        card_ = stopped if _CARD_REFUSAL in stopped.lower() else ""
+        if not card_:
+            # any line of it: what to pick instead comes after the refusal
+            line_ = next((ln.strip() for ln in reversed((last_error or "").splitlines())
+                          if _CARD_REFUSAL in ln.lower()), "")
+            if line_ and _install_crash(last_error)[0]:
+                card_ = line_[:200]
+        if card_:
+            other_ = ("310.9.16 (without -nvidia) is the same model with code "
+                      "for RTX 20 to 50: pick that, or set"
+                      if "310.9.16-nvidia" in f"{stopped}\n{last_error or ''}" else "Set")
+            rep.add(BAD, "The build picked for this install does not run on "
+                         "this card.",
+                    f"It said: {card_.rstrip('.')}. {other_} 'nvngx_dlssnr' back to auto "
+                    "- the tool then picks one that runs on your card - and "
+                    "install again.")
+            rep.verdict = ("The build picked will not run on this card - set "
+                           "'nvngx_dlssnr' to auto and install again.")
+            return rep
         if stopped:
             rep.add(BAD, "The install was stopped before it finished.",
                     f"It said: {stopped.rstrip('.')}. "
@@ -573,6 +765,13 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
         rep = _analyse_remix(install_dir, rep, since, man)
         _foreign_reshade(install_dir, since, rep, foreign)
         return rep
+    if rep.route == "amd":
+        # DLSSNR-AMD keeps its own log; none of the NVIDIA routes' logs or
+        # NGX lines below can describe it.
+        return _analyse_amd(install_dir, rep, since, man)
+    if rep.route == "foveated":
+        # CheekyFoveatedDLSS keeps its own logs and installs no ReShade.
+        return _analyse_foveated(install_dir, rep, since, man)
 
     feed = install_dir / FEED_LOG
     host = install_dir / HOST_LOG
@@ -647,6 +846,25 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                 "and greyed-out frame-gen multipliers are the usual result. "
                 "Try one at a time.")
 
+    if not (text or rtext or htext) and rep.route == "standalone" \
+            and _standalone_ran_here(install_dir, since):
+        # No ReShade.log, and the add-on that only ReShade loads wrote a
+        # session after this install: ReShade ran here and could not write
+        # its own log (#744 - four minutes of NR=Success read as "not
+        # started since the install").
+        rep.ran = True
+        try:
+            at = datetime.fromtimestamp(model.STANDALONE_LOG.stat().st_mtime).strftime("%d %b %H:%M")
+        except OSError:
+            at = ""
+        rep.add(WARN, "ReShade ran here and left no ReShade.log.",
+                f"The standalone add-on, which only ReShade loads, wrote its own "
+                f"log{' at ' + at if at else ''}, after this install. ReShade "
+                f"writes ReShade.log beside the game, so most likely the game "
+                f"cannot write to this folder - one known case is a folder only "
+                f"an administrator can write to (Program Files outside a Steam "
+                f"library) with the game started normally.")
+        return _analyse_standalone(rep, since, True, install_dir, man)
     if not (text or rtext or htext):
         return _explain_no_log(install_dir, man, rep, stale_reshade)
 
@@ -660,8 +878,13 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                 "quarantine, most likely. Restore it and install again.")
 
     # The motion-vector provider is named several times; the last is real.
-    prov = re.findall(
-        r"DLSS5_MV_PROVIDER=(\d+) \(([^)]+)\) -> (\S+) \(([^)]+)\)", text) if text else []
+    # Feeder 2.0.0's built-in estimator (provider 5) has no technique to name:
+    # "-> DLSS5_Feed.fx's own estimator (nothing to enable)". Unmatched, the
+    # last provider-3 line of an earlier session stood in for it and told a
+    # person on built-in vectors to switch LumeniteFX on (2.1.1).
+    prov = [(n, name, t or "", state or "builtin") for n, name, t, state in re.findall(
+        r"DLSS5_MV_PROVIDER=(\d+) \(([^)]+)\) -> "
+        r"(?:DLSS5_Feed\.fx's own estimator|(\S+) \(([^)]+)\))", text)] if text else []
     provider_tech = prov[-1][2] if prov and prov[-1][2] != "none" else ""
 
     # ReShade attaching to a D3D9 device while the install is for DXGI means
@@ -673,6 +896,19 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
     # explains everything the feed then fails to do, so it is the verdict
     # whatever the chain below settles on - short of frames delivered.
     rs_verdict = ""
+    # The feeder's devices on two GPUs (3.0): the frame and the fences never
+    # cross between adapters (feeder #100), so that is the cause whatever
+    # the next failure line says - a finding AND the headline. The helper's
+    # log speaks only when it is from the same launch (a stale host log
+    # from another day must not name today's GPUs).
+    hsame = bool(htext) and _helper_same_launch(text, htext, feed, host) \
+        and (not since or _fresh(host, since))
+    if feeder_route and (text or hsame):
+        from .. import gpu as _gpu
+        split = _gpu.adapter_split("\n".join(x for x in (text, htext if hsame else "") if x))
+        if split:
+            rep.add(BAD, "The feeder's devices are on two different GPUs.", split)
+            rs_verdict = split
 
     # --- what loaded ----------------------------------------------------
     if rtext:
@@ -704,12 +940,16 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
             want = UPSTREAM_ADDON_NAME
         elif rep.route == "standalone":
             want = STANDALONE_ADDON_NAME
+        elif rep.route == "uplift":
+            want = UPLIFT_ADDON_NAME
         else:
             want = NATIVE_ADDON_NAME
         if rep.route == "upstream":
             ours = [n for n in loaded if _upstream_named(n)]
         elif rep.route == "standalone":
             ours = [n for n in loaded if _standalone_named(n)]
+        elif rep.route == "uplift":
+            ours = [n for n in loaded if "uplift" in n.lower()]
         else:
             ours = [n for n in loaded if n.strip().lower() == want.lower()]
         # The feed log names the add-on it found; that counts as loaded too
@@ -717,7 +957,15 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
         if not ours and "DLSS 5 add-on: renodx" in (text or ""):
             ours = [want]
         others = [n for n in loaded if n not in ours and "Feed" not in n
-                  and "Bridge" not in n]
+                  and "Bridge" not in n and n.strip().lower() != _PROBE_NAME]
+        # An add-on also speaks in ReShade.log under its own name in
+        # brackets. #944's excerpt was sixteen "[Prey Luma]" warnings and no
+        # "Registered add-on" line, and the report never named the Luma mod
+        # that was running beside ours. A name that speaks is loaded.
+        registered = list(others)
+        for v in _addon_voices(rtext, rep.route):
+            if v not in loaded and v not in others and v.lower() != _PROBE_NAME:
+                others.append(v)
         # "Beside ours" only when ours is in the session: with it missing,
         # "did not load" below is the answer and this would bury it.
         if ours or any("Feed" in n for n in loaded):
@@ -727,7 +975,7 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
         # where nothing else would notice.
         if loaded and not ours and rep.route != "optiscaler"                 and not any("Feed" in n for n in loaded):
             rep.add(BAD, f"The '{want}' add-on did not load.",
-                    "ReShade registered " + (", ".join(others) if others else
+                    "ReShade registered " + (", ".join(registered) if registered else
                     "nothing else") + " but not the DLSS 5 add-on this route "
                     "needs. Check the .addon64 is still in the folder "
                     "(antivirus), then reinstall.")
@@ -781,7 +1029,7 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
             if plain:
                 rep.add(WARN, "Other ReShade add-ons are loaded: " + ", ".join(plain),
                         "They share the swap chain with the DLSS 5 add-on. If the "
-                        "picture flickers or nothing happens, move their .addon64 "
+                        "picture flickers or nothing happens, move their add-on "
                         "files out of the folder and test with ours alone.")
         # Two builds of one add-on in the same launch. ReShade loads every
         # .addon64 in the folder, so a copy left behind under another name -
@@ -979,7 +1227,7 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                         "game's settings and install again.")
         _shader_failures(rtext, provider_tech, rep)
         if "untested build" in rtext:
-            rep.add(WARN, "The add-on flagged your nvngx_dlssnr as an untested build.",
+            rep.add(WARN, "The add-on flagged your nvngx_dlssnr as a build it does not list.",
                     "It accepted it, but failures may be specific to that file.")
         if "focus window is the desktop window" in rtext:
             rep.add(INFO, "ReShade skipped a device whose window is the desktop.",
@@ -1033,13 +1281,33 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                     + " it again and give it that time, and check it "
                     "starts without the install if it closes again.")
         elif found is False:
-            rep.add(BAD, "DLSS5_Feed.fx never loaded.",
-                    "Check the ReShade overlay for a compile error and that "
-                    "reshade-shaders\\Shaders holds DLSS5_Feed.fx.")
+            gone_ = _feeder_shaders_gone(install_dir, man)
+            if gone_:
+                rep.add(BAD, f"{', '.join(gone_)} "
+                             f"{'is' if len(gone_) == 1 else 'are'} gone from "
+                             f"reshade-shaders\\Shaders.",
+                        ("The install wrote it there and it is no longer in the "
+                         "folder" if len(gone_) == 1 else
+                         "The install wrote them there and they are no longer in "
+                         "the folder")
+                        + " - antivirus quarantine, or the shader pack was "
+                        "tidied up. Without " + ("it" if len(gone_) == 1 else "them")
+                        + " the feed never comes up and nothing reaches DLSS 5. "
+                        "Install again.")
+                rs_verdict = ("A shader the feed needs was removed after the install - install again."
+                              if len(gone_) == 1 else
+                              "Shaders the feed needs were removed after the install - install again.")
+            else:
+                rep.add(BAD, "DLSS5_Feed.fx never loaded.",
+                        "Check the ReShade overlay for a compile error and that "
+                        "reshade-shaders\\Shaders holds DLSS5_Feed.fx.")
 
         if prov and not pending:
             _n, name, _t, state = prov[-1]
-            if "enabled" in state:
+            if state == "builtin":
+                rep.add(OK, "Motion vectors: the feeder's built-in estimator "
+                            "(nothing to enable).")
+            elif "enabled" in state:
                 rep.add(OK, f"Motion vectors: {name} is enabled.")
             elif "not installed" in state:
                 # Issue #101: the report said "not installed" over a file
@@ -1092,11 +1360,38 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                         "The sampled depth is flat. " + _DEPTH_HINT)
 
         if "host spawned" in text:
-            rep.add(OK, "The 32-bit helper process started.")
+            rep.add(OK, "The helper process (host64) started.")
             if "host connected" in text:
                 rep.add(OK, "The game and the helper are talking.")
             else:
-                rep.add(BAD, "The helper started but never connected.")
+                mis = re.search(r"speaks protocol v(\d+), this (?:add-on|host) v(\d+)",
+                                "\n".join(x for x in (text, htext) if x))
+                if mis:
+                    # Feeder 2.0.0 (IPC v12): an add-on and a host from
+                    # different releases refuse each other.
+                    rep.add(BAD, "The add-on and host64\\dlss5-feed-host64.exe "
+                                 "are from different DLSS5-Feeder releases.",
+                            f"One side speaks protocol v{mis.group(1)}, the other "
+                            f"v{mis.group(2)}, and they refuse each other. Close "
+                            f"the game, wait until dlss5-feed-host64.exe has "
+                            f"exited, and install again.")
+                    rs_verdict = ("The feeder's add-on and its helper are from "
+                                   "different releases - close the game and "
+                                   "install again.")
+                else:
+                    rep.add(BAD, "The helper started but never connected.")
+            # #987: the game threw its device away seconds after start, before
+            # the helper connected, and ReShade refused the add-on on the new
+            # one; the crash came a second later.
+            if "rejected late add-on registration" in text:
+                rep.add(WARN, "The game rebuilt its graphics device during "
+                              "start-up, and ReShade refused the add-on on the "
+                              "new one.",
+                        "The feeder's log: 'a new Vulkan device generation "
+                        "appeared, but ReShade rejected late add-on "
+                        "registration'. Start the game in fullscreen or "
+                        "borderless at the display's own resolution, so it "
+                        "starts in the mode it ends up in and does not rebuild.")
             rep.add(INFO, "On 32-bit the DLSS 5 page in the game's overlay "
                           "drives the 64-bit helper; the helper's own window "
                           "is there too, but do not alt-tab to it while "
@@ -1147,6 +1442,38 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                     "Changing resolution while neural rendering is on forces a "
                     "rebuild and is a common cause of freezes.")
 
+    # D3D12_ERROR_INVALID_REDIST (#1035): Windows refused every Direct3D 12
+    # device in this process, ours included. The exe exports
+    # D3D12SDKVersion/D3D12SDKPath (AoE3DE: 4 and ".\\"), the Agility SDK
+    # it points at is not on disk, and Windows' own D3D12 is older than the
+    # version asked for. ReShade logs it whichever route made the device,
+    # and the feeder, standalone and renodx routes all need one - so it is
+    # read before the route readers, which return early (standalone).
+    # The helper mode makes its device in host64's process, where the game's
+    # request does not apply; ReShade there may still log the game's own
+    # probe, so a helper install is not answered with this (gate 2.1.1).
+    if not man.get("feed_helper") and _INVALID_REDIST.search(
+            "\n".join(x for x in (text, htext, rtext) if x)):
+        from .. import pe as _pe
+        exe = install_dir / str(man.get("exe") or "")
+        why = _pe.agility_unmet(exe) if man.get("exe") else ""
+        rep.add(BAD, "Windows would not create a Direct3D 12 device in this "
+                     "game's process (D3D12_ERROR_INVALID_REDIST, 0x887E0003).",
+                (why + " " if why else
+                 "The usual cause: the game asks Windows for a Direct3D 12 "
+                 "Agility SDK it does not ship, and this Windows' own is "
+                 "older. ")
+                + "The game itself does not draw with Direct3D 12 and never "
+                "notices; every route that needs a Direct3D 12 device inside "
+                "the game fails the same way. Nothing this install wrote "
+                "causes it. The feeder route can run DLSS outside the game, "
+                "which may get past this: pick the feeder route, tick 'run "
+                "DLSS in a helper process' in the game's settings, install "
+                "again and press 'did it work?'.")
+        rep.verdict = ("Direct3D 12 cannot start inside this game on this "
+                       "Windows - see below for the feeder's helper mode.")
+        return rep
+
     # The standalone add-on keeps a log of its own, outside the folder; it
     # says more than ReShade.log ever can on this route.
     if rep.route == "standalone":
@@ -1157,6 +1484,9 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
     # to the "confirm it in the overlay" answer below.
     if rep.route == "upstream" and "[NRPRE]" in rtext:
         return _analyse_upstream(rep, rtext)
+    # GITC-Uplift says in ReShade.log what it is doing (#946).
+    if rep.route == "uplift" and "Uplift" in rtext:
+        return _analyse_uplift(rep, rtext, install_dir)
 
     # --- the decisive part, from whichever log has it --------------------
     joined = "\n".join(x for x in (text, htext, rtext) if x)
@@ -1230,8 +1560,12 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                 "Motion) and start it again: where a game draws with Vulkan, "
                 "this combination has been reported to take it down.")
 
-    rec = re.search(r"### CRASH RECORDED ###\s+exception (0x[0-9A-Fa-f]+)[^\n]*?"
-                    r"last doing: ([^\n]+)", joined)
+    # Feeder 1.19 prints "### EXCEPTION RECORDED ###  exception 0x.. (reading
+    # address ..) at .. in <module path>; this add-on was last doing: .."
+    # where it used to print CRASH RECORDED with a stack line (#562: a crash
+    # inside the game's own PepegaScript.asi read "no effect runtime").
+    rec = re.search(r"### (?:CRASH|EXCEPTION) RECORDED ###\s+exception "
+                    r"(0x[0-9A-Fa-f]+)[^\n]*?last doing: ([^\n]+)", joined)
     if rec:
         dump = re.search(r"crash dump written: ([^\n]+?)\s+--", joined)
         where = (f" and the dump ({dump.group(1).strip()}; zip it, it shrinks "
@@ -1239,6 +1573,12 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
         # Whose crash is it? The feeder's handler catches every crash in the
         # process, its own and the game's alike, and prints the module chain.
         chain = _fault_chain(joined, "crash")
+        if not chain:
+            # No stack line: the new shape names the faulting module only.
+            _at = re.search(r"### (?:CRASH|EXCEPTION) RECORDED ###[^\n]*?"
+                            r" at [0-9A-Fa-f]+ in ([^;\n]+?);", joined)
+            if _at:
+                chain = [re.split(r"[\\/]", _at.group(1).strip())[-1]]
         inner = chain[0] if chain else ""
         mine = [c for c in chain if _in(c, _OURS_IN_STACK)]
         pacer_note = (" The feed also measured an external frame pacer on "
@@ -1262,6 +1602,26 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                     "here and confirm the game is stable on its own.")
             rep.verdict = ("The crash is in the game's own code - no add-on "
                            "in the stack.")
+        elif (chain and not mine and not _in(inner, _NGX_IN_STACK)
+              and inner.lower().endswith(".asi")
+              and not any(Path(str(f)).name.lower() == inner.lower()
+                          for f in (man.get("files") or []))):
+            # The faulting file is not one this install wrote, not NVIDIA's
+            # runtime and not the game: a mod or hook another program put in
+            # the folder. "no feed work has run" says it fell before ours.
+            _early = "nothing yet" in rec.group(2)
+            rep.add(BAD, f"The crash ({rec.group(1)}) is inside {inner}, a "
+                         f"file this tool did not install.",
+                    "The feed's own handler recorded it"
+                    + (" before the feeder had done any work, so the fault is "
+                       "in that file's own code. " if _early else ". ")
+                    + ("An .asi file is a plugin loaded into the game by a "
+                       "mod loader. " if inner.lower().endswith(".asi") else "")
+                    + "Take " + inner + " (or the mod that owns it) out of "
+                    "the game's folder, start the game once, and put it back "
+                    "only if the crash stays away." + pacer_note)
+            rep.verdict = (f"The crash is in {inner}, not in this install - "
+                           f"take that file out and try again.")
         elif chain and _in(inner, _NGX_IN_STACK):
             _m = man or {}
             _sa = _dlss_mod().standalone_fits(str(_m.get("api") or ""),
@@ -1280,15 +1640,32 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                     + "roll it back to 616.56.")
             rep.verdict = ("The crash is in the graphics runtime, not in the "
                            "feed - try another DLSS 5 add-on build.")
+        elif _BAD_ALLOC.search(rec.group(0)):
+            # #1104: a C++ bad_alloc is an allocation that failed, whichever
+            # module raised it. Another feeder build does not add memory.
+            _x86 = (man or {}).get("bitness") == 32
+            rep.add(BAD, f"The game ran out of memory ({rec.group(1)}, "
+                         f"std::bad_alloc).",
+                    ("A 32-bit game can use 2 GB, or 4 GB when its exe is "
+                     "large address aware, however much memory the PC has. "
+                     "The game, ReShade and the feed share it. Lower the "
+                     "game's texture quality, anti-aliasing and resolution, "
+                     "take other mods and overlays out, and start it again."
+                     if _x86 else
+                     "An allocation failed in the game's process. Close other "
+                     "programs, let Windows manage the page file, lower the "
+                     "game's texture quality, and start it again.")
+                    + " If it still closes, uninstall here and start the game "
+                    "once: that shows whether it closes on its own.")
+            rep.verdict = ("The game ran out of memory - lower its texture "
+                           "quality and anti-aliasing, then start it again.")
         else:
             named = (f" The stack is {' <- '.join(chain[:4])}." if chain else "")
             rep.add(BAD, f"The feed recorded a crash ({rec.group(1)}) while "
                          f"{rec.group(2).strip()}.",
                     "That is the feeder itself going down, not the install."
-                    + named + pacer_note + " Two things to try in the "
-                    "game's settings: another 'feeder build' from the list (the "
-                    "stable release is the long-tested 32-bit path), and a "
-                    "lower work resolution. Then report it to the "
+                    + named + pacer_note + _feed_crash_tries(_feed_dial(man))
+                    + " Then report it to the "
                     "DLSS5-Feeder project with this log" + where + ".")
             rep.verdict = ("The feed crashed after starting - a feeder bug; "
                            "try another feeder build.")
@@ -1399,9 +1776,9 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                      "and dlss5-feed-helper.addon64.",
                 "The feed logged that dlss5-feed-helper.addon64 is beside "
                 "it, so dlss5-feed.addon64 stood down and did nothing in the "
-                "game's process. This tool "
-                "does not install the helper mode. If you added it on "
-                "purpose, take dlss5-feed.addon64 out; if not, delete "
+                "game's process. For the helper mode, tick 'run DLSS in a "
+                "helper process' in the game's settings and install again - "
+                "it puts in the helper add-on alone. Otherwise delete "
                 "dlss5-feed-helper.addon64. Then start the game again.")
         rep.verdict = "Two feeder add-ons in one folder - keep one of the two."
         return rep
@@ -1423,13 +1800,13 @@ def _analyse(install_dir: Path, last_error: str, foreign: list) -> Report:
                          f"inside this game's process{code}.",
                     "That is the feeder's own reading: this game's process "
                     "is the problem, not necessarily the GPU or driver. Try "
-                    "the standalone-dlssnr or optiscaler route for this game. "
-                    "Feeder "
-                    "1.18.0-beta also has a 64-bit helper mode "
-                    "(dlss5-feed-helper.addon64) that this tool does not "
-                    "install; its release page explains it.")
+                    "the standalone-dlssnr or optiscaler route for this game, "
+                    "or keep the feeder and tick 'run DLSS in a helper "
+                    "process' in the game's settings: DLSS then runs in "
+                    "host64\\dlss5-feed-host64.exe, outside the game.")
             rep.verdict = ("DLSS could not start inside this game's process - "
-                           "try another route.")
+                           "tick 'run DLSS in a helper process', or try another "
+                           "route.")
         else:
             rep.add(BAD, f"NGX refused to set DLSS up{code}.",
                     "Try another route for this game. If you press 'report a "

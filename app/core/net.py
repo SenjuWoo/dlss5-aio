@@ -9,26 +9,40 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
-import ssl
 import stat
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import zipfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
-from . import sources
+from . import log, sources
+
+UA = sources.UA                # what every request of this tool calls itself
 
 CACHE = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "dlss5-aio" / "cache"
 _CACHE_LOCK = threading.RLock()
 MAX_DOWNLOAD = 2 * 1024 * 1024 * 1024
+# OptiScaler packages with their models unpack to about 2 GiB already.
+MAX_UNPACKED = 2 * MAX_DOWNLOAD
 MAX_TEXT = 16 * 1024 * 1024
 MAX_ZIP_MEMBERS = 20000
+
+
+def __getattr__(name: str):
+    """`net.urllib` is loaded by the first one who asks for it.
+
+    urllib.request, ssl and zipfile are imported where they are used: at the
+    top of the file they cost every start about a tenth of a second before
+    the window is there, whether anything is downloaded or not."""
+    if name == "urllib":
+        import urllib.request
+        return urllib
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @contextmanager
@@ -134,11 +148,14 @@ def disk_full_message(e: BaseException, game_dir=None, cache_dir=None) -> str:
         where.append(f"in the tool's download cache (%LOCALAPPDATA%\\dlss5-aio, "
                      f"{c}, {_free_on(c)})")
     need = " and ".join(where) if where else "beside the game and in the tool's cache"
-    return (f"{head} The install needs a few hundred MB {need} - free some "
-            f"up, then install again.")
+    # wilsjo2's OptiScaler package unpacks to 1.95 GB per game folder and
+    # sits in the cache as a 1.13 GB zip plus the same 1.95 GB (v0.10.3.3).
+    return (f"{head} Most installs need a few hundred MB {need}; wilsjo2's "
+            f"OptiScaler build needs about 2 GB beside the game and 3 GB in "
+            f"the cache. Free some up, then install again.")
 
 
-_SSL: ssl.SSLContext | None = None
+_SSL = None                    # the context ssl_context() made
 
 
 def _host(url: str) -> str:
@@ -232,7 +249,7 @@ def net_kind(e) -> str:
     low = text.lower()
     if "certificate_verify_failed" in low:
         return ""
-    if isinstance(e, urllib.error.HTTPError):
+    if isinstance(e, HTTPError):
         return ""
     winerror = getattr(e, "winerror", None) or getattr(
         getattr(e, "reason", None), "winerror", None)
@@ -282,7 +299,7 @@ def net_explain(kind: str, host: str = "") -> tuple[str, str]:
     return "", ""
 
 
-class Unreachable(urllib.error.URLError):
+class Unreachable(URLError):
     """A connection that failed for a reason net_kind() can name.
 
     A URLError still, so every caller that catches one keeps working; its
@@ -300,7 +317,7 @@ class Unreachable(urllib.error.URLError):
         return self.message
 
 
-def unreachable(host: str, e: BaseException) -> "Unreachable | None":
+def unreachable(host: str, e: BaseException) -> Unreachable | None:
     """The error to raise for a connection net_kind() names, else None."""
     if isinstance(e, Unreachable):
         return e
@@ -308,7 +325,7 @@ def unreachable(host: str, e: BaseException) -> "Unreachable | None":
     return Unreachable(host, kind, e) if kind else None
 
 
-def ssl_context() -> ssl.SSLContext:
+def ssl_context():
     """Windows' root store plus the certifi bundle shipped in the exe.
 
     Python reads the Windows certificate store once, as it is. A freshly
@@ -324,6 +341,7 @@ def ssl_context() -> ssl.SSLContext:
     certifi installed, the Windows store alone is used.
     """
     global _SSL
+    import ssl
     if _SSL is None:
         ctx = ssl.create_default_context()
         bundle = ca_bundle()
@@ -369,6 +387,14 @@ class WrongContent(RuntimeError):
     """The server answered, but not with the file that was asked for."""
 
 
+class HashMismatch(WrongContent):
+    """The file arrived whole and is not the one the SHA-256 stands for."""
+
+
+class Replaced(HashMismatch):
+    """A numbered release holds another file than this PC first got from it."""
+
+
 def _looks_right(path: Path, suffix: str) -> bool:
     """Does the file start the way a `suffix` file must?
 
@@ -388,6 +414,7 @@ def _looks_right(path: Path, suffix: str) -> bool:
     if not head.startswith(magic):
         return False
     if suffix.lower() == ".zip":
+        import zipfile
         return zipfile.is_zipfile(path)
     return True
 
@@ -401,9 +428,27 @@ def _head(path: Path, n: int = 24) -> bytes:
 
 
 def _https_url(url: str) -> None:
-    parsed = urllib.parse.urlsplit(url)
+    parsed = urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("A download must use HTTPS without embedded credentials.")
+
+
+def check_final_host(url: str, response) -> str:
+    """The host an answer really came from, after any redirect.
+
+    A host this tool names (sources.known_host) may only send it on to
+    another of them: github.com keeps its files on a second host, and any
+    other address is somebody else's file."""
+    final = response.geturl() if callable(getattr(response, "geturl", None)) else url
+    _https_url(final)
+    asked, host = urlsplit(url).hostname, urlsplit(final).hostname
+    if sources.known_host(asked) and not sources.known_host(host):
+        raise WrongContent(
+            f"{asked} passed this download on to {host}, which is not one of "
+            f"the servers this tool downloads from. That is usually a proxy, "
+            f"a DNS filter or a login page in the way. Nothing was written; "
+            f"try again from another network.")
+    return host
 
 
 def read_bounded(stream, limit: int = MAX_TEXT) -> bytes:
@@ -414,55 +459,160 @@ def read_bounded(stream, limit: int = MAX_TEXT) -> bytes:
     return data
 
 
+def _binding(name: str) -> dict:
+    """{url, sha256, size, etag} as kept beside a cached file, or {}."""
+    try:
+        bound = json.loads(inside(cache_dir(), name + ".source.json").read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}
+    return bound if isinstance(bound, dict) else {}
+
+
+def _bind(dest: Path, url: str, digest: str, etag: str = "") -> None:
+    replace_bytes(dest.with_name(dest.name + ".source.json"), json.dumps(
+        {"url": url, "sha256": digest, "size": dest.stat().st_size, "etag": etag}).encode("utf8"))
+
+
+def cached_url(path: Path) -> str:
+    """The address a file in the cache was downloaded from, or "". Handing it
+    back to download() under the same name serves the file without a request,
+    so a resolver that cannot reach its API can offer the copy it already has."""
+    try:
+        url = _binding(Path(path).name)["url"]
+        _https_url(url)
+        return url
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return ""
+
+
 def download(url: str, name: str, progress=None, force: bool = False,
-             attempts: int = 4, max_bytes: int = MAX_DOWNLOAD) -> Path:
-    """Fetch one origin-bound cache entry without concurrent partial-file writes."""
+             attempts: int = 4, max_bytes: int = MAX_DOWNLOAD,
+             expected_sha256: str = "", expected_size: int = 0) -> Path:
+    """Fetch one origin-bound cache entry without concurrent partial-file writes.
+
+    `expected_sha256` and `expected_size` are what the caller knows about the
+    file. Without a hash the one GitHub lists for a release file is used
+    (sources.published), so callers that pass only an address are checked too.
+    """
     with cache_locked():
-        return _download(url, name, progress, force, attempts, max_bytes)
+        return _download(url, name, progress, force, attempts, max_bytes,
+                         expected_sha256.lower(), expected_size)
 
 
-def _download(url: str, name: str, progress, force: bool,
-              attempts: int, max_bytes: int) -> Path:
-    """Download to the cache and return the path. progress(done, total).
+def _download(url: str, name: str, progress, force: bool, attempts: int, max_bytes: int,
+              given: str, size: int) -> Path:
+    """The cached file when it still is what was downloaded, else a new one.
 
-    Retries on failure and resumes from a partial file with an HTTP Range
-    request - dropping 150 MB and starting over because a connection blipped
-    is miserable on a slow line.
+    Every hit is hashed again: a file somebody changed or a disk damaged
+    would otherwise go into every game installed after it. That takes a
+    second for each gigabyte, and the largest package is a little over one.
     """
     _https_url(url)
     if not name or Path(name).name != name or "/" in name or "\\" in name or ":" in name:
         raise ValueError("A download cache name must be a plain filename.")
     dest = inside(cache_dir(), name)
-    source = inside(cache_dir(), dest.name + ".source.json")
-    try:
-        bound = json.loads(source.read_text(encoding="utf8"))
-        same_source = bound == {"url": url}
-    except (OSError, ValueError):
-        same_source = False
-    if dest.is_file() and dest.stat().st_size > 0 and not force:
-        if same_source and dest.stat().st_size <= max_bytes and _looks_right(dest, dest.suffix):
-            if progress:
-                progress(dest.stat().st_size, dest.stat().st_size)
-            return dest
+    bound = _binding(dest.name)
+    same_source = bound.get("url") == url
+    recorded = str(bound.get("sha256") or "") if same_source else ""
+    # A release with a number in its tag is one build for good. GitHub's
+    # "latest" redirect and a tag like "nightly" hand out a new file under
+    # the same address on purpose, so those are asked for again every time.
+    tag = sources.release_tag(url)
+    numbered = bool(re.search(r"\d", tag or ""))
+    moving = tag is not None and not numbered
+    first = recorded if numbered and not given else ""
+
+    def wanted(digest: str) -> str:
+        """The hash the file should have, "" when nobody gives one. A list
+        that disagrees with the file is read again: it can be hours old."""
+        want = given or sources.published(url)
+        return want if given or want in ("", digest) else sources.published(url, live=True)
+
+    def check(digest: str, length: int) -> str:
+        want = wanted(digest)
+        # Listed like this, or not listed at all. A list that names another
+        # file than the one that came means it was damaged on the way.
+        if first and digest != first and want in ("", digest):
+            raise _replaced(url, dest, first, digest)
+        want = want or first
+        if (want and digest != want) or (size and length != size):
+            expected = f"SHA-256 {want[:12]}..." if want and digest != want else f"{size} bytes"
+            raise HashMismatch(
+                f"{name}: {_host(url)} sent a file that is not the one it should be "
+                f"({length} bytes, SHA-256 {digest[:12]}...; expected {expected}). It was "
+                f"damaged on the way, or somebody changed it. Nothing was "
+                f"written; try again later or from another network.")
+        return want
+
+    if first and wanted(first) not in ("", first):
+        raise _replaced(url, dest, first, wanted(first))
+    spare = False
+    if (same_source and not force and dest.is_file() and 0 < dest.stat().st_size <= max_bytes
+            and _looks_right(dest, dest.suffix)):
+        length, have = dest.stat().st_size, sha256(dest)
+        if recorded and have != recorded:
+            log.write(f"download cache: {name} is not what was saved; it is fetched again", "warn")
+        elif size in (0, length):
+            want = wanted(have)
+            if have == want or (recorded and not want and not moving):
+                if not recorded:
+                    _bind(dest, url, have)
+                if progress:
+                    progress(length, length)
+                return dest
+            # Nothing to check it against: an entry from before hashes were
+            # kept, or an address that moves on. Asked for again, and good
+            # enough while there is no connection.
+            spare = not want
         # A bad file in the cache is fetched again, not served forever (#140).
-    tmp = inside(cache_dir(), dest.name + ".part")
     # Unbound partial bytes might belong to a different URL or an older asset.
     if not same_source:
-        tmp.unlink(missing_ok=True)
+        dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+    try:
+        _transfer(url, dest, progress, attempts, max_bytes, check)
+    except Exception as e:
+        if not spare:
+            raise
+        log.write(f"download {name}: {e}. The copy already in the cache is used, unchecked.", "warn")
+    return dest
+
+
+def _replaced(url: str, dest: Path, first: str, now: str) -> Replaced:
+    page = url.rsplit("/", 1)[0].replace("/releases/download/", "/releases/tag/")
+    return Replaced(
+        f"{dest.name}: the file in this release is not the one this PC first "
+        f"downloaded from it (SHA-256 {first[:12]}... then, {now[:12]}... now), "
+        f"and the release still has the same version. The publisher may have "
+        f"put a correction there, or somebody else may have: see {page}. "
+        f"Nothing was written. To take the new file, delete "
+        f"{dest.name}.source.json in {dest.parent} and try again.")
+
+
+def _transfer(url: str, dest: Path, progress, attempts: int, max_bytes: int, check) -> None:
+    """Download into the cache. progress(done, total); check(sha256, size)
+    raises HashMismatch, or returns the hash it compared with.
+
+    Retries on failure and resumes from a partial file with an HTTP Range
+    request - dropping 150 MB and starting over because a connection blipped
+    is miserable on a slow line.
+    """
+    import ssl
+    import urllib.request
+    name = dest.name
+    tmp = inside(cache_dir(), name + ".part")
     last: Exception | None = None
     etag = None
 
     for attempt in range(attempts):
         have = tmp.stat().st_size if tmp.is_file() else 0
-        headers = dict(sources.UA)
+        headers = dict(UA)
         if have and attempt and etag:            # resume only the same entity
             headers["Range"] = f"bytes={have}-"
             headers["If-Range"] = etag
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=120, context=ssl_context()) as r:
-                if callable(getattr(r, "geturl", None)):
-                    _https_url(r.geturl())
+                host = check_final_host(url, r)
                 resuming = r.status == 206
                 if resuming:
                     content_range = str(r.headers.get("Content-Range") or "")
@@ -501,18 +651,23 @@ def _download(url: str, name: str, progress, force: bool,
                     f"usually a proxy, DNS filter or antivirus page standing "
                     f"in for the download. Nothing was written; try again "
                     f"or from another network.")
+            digest = sha256(tmp)
+            listed = check(digest, tmp.stat().st_size)
             tmp.replace(dest)
-            bound_tmp = inside(cache_dir(), source.name + ".part")
-            try:
-                bound_tmp.write_text(json.dumps({"url": url}), encoding="utf8")
-                bound_tmp.replace(source)
-            finally:
-                bound_tmp.unlink(missing_ok=True)
-            return dest
+            _bind(dest, url, digest, etag or "")
+            log.write(f"download {name}: {dest.stat().st_size} bytes from {host}, SHA-256 {digest}"
+                      + ("" if listed else " (not verified: no published hash)"))
+            return
+        except HashMismatch as e:
+            tmp.unlink(missing_ok=True)
+            # Once is a bad transfer; twice is what the server has.
+            if isinstance(last, HashMismatch) or attempt == attempts - 1:
+                raise
+            last = e
         except WrongContent:
             tmp.unlink(missing_ok=True)
             raise                                # the same page comes back
-        except urllib.error.HTTPError as e:
+        except HTTPError as e:
             tmp.unlink(missing_ok=True)          # 4xx/5xx: resuming won't help
             # ...but a 5xx is the server having a bad second, not a wrong
             # URL. The big files come through here, and an overloaded host
@@ -585,6 +740,27 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def replace_bytes(path: Path, data: bytes, check=None) -> None:
+    """Write a whole file beside itself, then swap it in: a failed or
+    concurrent write never leaves half a file under the real name. `check()`
+    runs right before the swap; what it raises leaves the old file alone."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".aio-part", dir=path.parent)
+    part = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if part.read_bytes() != data:
+            raise OSError(f"{path.name} did not read back as written")
+        if check:
+            check()
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 class OutsideError(ValueError):
     """A path from a file or an archive pointed outside where it may write."""
 
@@ -623,7 +799,50 @@ def inside(root: Path, rel: str, absolute_ok: bool = False) -> Path:
     return target
 
 
+def unzip_inside(zpath: Path, dest: Path) -> None:
+    """Unpack a whole downloaded zip into dest, refusing it before the first
+    write when any member would land outside dest or is a symbolic link.
+
+    CPython's extractall already drops `..` and drive parts, but it does so
+    silently and keeps going, and a link member is somebody else's path we
+    would write through next (#1025). A release archive never needs either.
+    zip_entries then bounds the count and the unpacked size, and every member
+    is checked against the size and CRC the archive gives for it."""
+    import zipfile
+    dest = Path(dest)
+    with zipfile.ZipFile(zpath) as z:
+        for info in z.infolist():
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise OutsideError(f"{zpath.name}: {info.filename} is a symbolic link - refused.")
+            inside(dest, info.filename)
+        infos = zip_entries(z)
+        dest.mkdir(parents=True, exist_ok=True)
+        for info in infos:
+            target = inside(dest, info.filename)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _copy_member(z, info, target)
+
+
+def refuse_links(root: Path) -> None:
+    """After an outside program unpacked into root (7-Zip, tar.exe): no link,
+    junction or reparse point may be in there (#1025)."""
+    root = Path(root)
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        for n in dirs + files:
+            p = Path(dirpath) / n
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if os.path.islink(p) or getattr(st, "st_file_attributes", 0) & 0x400:
+                raise OutsideError(f"{p.relative_to(root)} in the unpacked archive is a link - refused.")
+
+
 def zip_members(zpath: Path) -> list[str]:
+    import zipfile
     with zipfile.ZipFile(zpath) as z:
         return [info.filename for info in zip_entries(z)]
 
@@ -632,10 +851,11 @@ _WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10
                     *(f"LPT{i}" for i in range(1, 10))}
 
 
-def zip_entries(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
-    """Preflight archive names and bounds before any member reaches the disk."""
+def zip_entries(archive) -> list:
+    """The members of an open ZipFile, their names and sizes checked before
+    any of them reaches the disk."""
     infos = archive.infolist()
-    if len(infos) > MAX_ZIP_MEMBERS or sum(info.file_size for info in infos) > MAX_DOWNLOAD:
+    if len(infos) > MAX_ZIP_MEMBERS or sum(info.file_size for info in infos) > MAX_UNPACKED:
         raise WrongContent("The archive exceeds its extraction limit.")
     seen = set()
     for info in infos:
@@ -653,7 +873,7 @@ def zip_entries(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
     return infos
 
 
-def _copy_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, target: Path) -> None:
+def _copy_member(archive, member, target: Path) -> None:
     with archive.open(member) as source, target.open("wb") as dest:
         shutil.copyfileobj(source, dest, 1 << 20)
     if target.stat().st_size != member.file_size:
@@ -662,6 +882,7 @@ def _copy_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo, target: Path
 
 def extract_one(zpath: Path, member_suffix: str, dest: Path, writer=None) -> None:
     """Extract one unambiguous member, committing only after CRC/size checks."""
+    import zipfile
     with zipfile.ZipFile(zpath) as z:
         suffix = member_suffix.replace("\\", "/").lower()
         matches = [info for info in zip_entries(z) if not info.is_dir()
@@ -693,6 +914,7 @@ def extract_tree(zpath: Path, inner_dir: str, dest_dir: str, out_root: Path,
 
     `only_names` keeps just those file names (case-insensitive) - used to
     take one shader out of a pack instead of the whole pack."""
+    import zipfile
     written: list[Path] = []
     key = inner_dir.strip("/").lower()
     with zipfile.ZipFile(zpath) as z:
@@ -724,7 +946,9 @@ def extract_tree(zpath: Path, inner_dir: str, dest_dir: str, out_root: Path,
             selected.append((info, target, tail))
         for info, target, tail in selected:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
+            # The name of a staged copy: the next install removes one a crash left.
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=target.name + ".", suffix=".aio-part",
+                                             delete=False) as handle:
                 temporary = Path(handle.name)
             try:
                 _copy_member(z, info, temporary)
@@ -744,18 +968,18 @@ def extract_tree(zpath: Path, inner_dir: str, dest_dir: str, out_root: Path,
 
 def fetch_text(url: str, _try: int = 0) -> bytes:
     _https_url(url)
-    req = urllib.request.Request(url, headers=sources.UA)
+    import urllib.request
+    req = urllib.request.Request(url, headers=UA)
     try:
         with urllib.request.urlopen(req, timeout=60, context=ssl_context()) as r:
-            if callable(getattr(r, "geturl", None)):
-                _https_url(r.geturl())
+            check_final_host(url, r)
             return read_bounded(r)
-    except urllib.error.URLError as e:
-        if (isinstance(e, urllib.error.HTTPError)
+    except URLError as e:
+        if (isinstance(e, HTTPError)
                 and e.code in RETRY_CODES and _try < RETRIES):
             time.sleep(RETRY_WAIT * (_try + 1))
             return fetch_text(url, _try + 1)
-        if not isinstance(e, urllib.error.HTTPError):
+        if not isinstance(e, HTTPError):
             if untrusted(url.split("/")[2], e):
                 raise untrusted(url.split("/")[2], e) from e
             if unreachable(_host(url), e):
@@ -764,7 +988,7 @@ def fetch_text(url: str, _try: int = 0) -> bytes:
         # (HTTPError is a URLError; the checks below apply to it only)
         # Same anonymous API allowance as sources._get; keep the message
         # identical so the user sees one clear explanation either way.
-        if e.code in (403, 429) and urllib.parse.urlsplit(url).hostname == "api.github.com":
+        if e.code in (403, 429) and urlsplit(url).hostname == "api.github.com":
             raise sources.RateLimited(
                 "GitHub is rate limiting this connection (60 anonymous API "
                 "requests per hour). Wait an hour and try again, or use a VPN / "
@@ -800,8 +1024,8 @@ def json_get(url: str):
     matching is unchanged. A 404 or a 401 IS the answer and is raised.
     """
     try:
-        return json.loads(fetch_text(url).decode("utf8"))
-    except urllib.error.HTTPError as e:
+        return sources.note_digests(json.loads(fetch_text(url).decode("utf8")))
+    except HTTPError as e:
         if e.code in (401, 404, 410):
             raise
         data = sources.release_json_html(url)
@@ -815,6 +1039,12 @@ def json_get(url: str):
             raise
         sources.last_fallback = _HTML_FALLBACK
         return data
+
+
+def offline() -> bool:
+    """DLSS5_AIO_OFFLINE=1: nothing is asked of the network that the person
+    did not ask for by installing or updating something."""
+    return bool(os.environ.get("DLSS5_AIO_OFFLINE"))
 
 
 def human(n: float) -> str:

@@ -6,12 +6,7 @@ everything here has to be true of the folder it describes.
 Part of core/diagnose; see __init__.py.
 """
 from __future__ import annotations
-import itertools
-import json
-import os
 import re
-import time
-from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -25,8 +20,9 @@ from .live import _bridge_excerpt, _bridge_text
 
 __all__ = [
     "CLOSED_ITSELF", "NEVER_STARTED", "_block", "_dlss_record_root",
-    "_last_lines", "_presence", "answered", "event_line", "said_started",
-    "_reshade_excerpt", "_their_provider", "_tool_log_lines", "issue_body"
+    "_last_lines", "_presence", "answered", "refused_reason", "anticheat_named", "event_line", "said_started",
+    "_reshade_excerpt", "_their_provider", "_tool_log_lines", "issue_body",
+    "PASTE_FIRST", "NO_PASTE_FIRST", "issue_url", "event_module"
 ]
 
 def _reshade_excerpt(text: str, n: int = 25, budget: int = 1500) -> list[str]:
@@ -55,14 +51,34 @@ def _reshade_excerpt(text: str, n: int = 25, budget: int = 1500) -> list[str]:
     firm |= {i for i, ln in enumerate(kept) if "[NRPRE] " in ln}
     firm |= set(sorted(i for i, ln in enumerate(kept)
                        if any(k in ln for k in _RESHADE_ALSO))[-8:])
+    # The diagnosis tells a Direct3D 9 device from a DXGI swap chain by these
+    # two lines alone ("Direct3DCreate9" without "CreateSwapChain"). A log full
+    # of WARN lines pushed the newest of each out of the excerpt, and the
+    # replay of #823 answered something else than the machine had (2.1.0).
+    # Only the newest line of each key is held: "Redirecting Direct3DCreate9"
+    # is written by the dozen on a D3D9 game and the driver rule reads other
+    # lines than those.
+    pinned = set()
+    for key in _RESHADE_DECIDES:
+        at = [i for i, ln in enumerate(kept) if key in ln]
+        if at:
+            firm.add(at[-1])
+            pinned.add(_HOOK_ADDRESSES.sub("", kept[at[-1]].rstrip())[:200])
     rest = [i for i in range(len(kept)) if i not in firm][-n:]
     lines = [_HOOK_ADDRESSES.sub("", kept[i].rstrip())[:200]
              for i in sorted(firm | set(rest))]
-    for spare in (lambda ln: ln not in held and not any(k in ln for k in _RESHADE_FIRM + _RESHADE_ALSO),
-                  lambda ln: ln not in held and not any(k in ln for k in _RESHADE_FIRM),
+    for spare in (lambda ln: ln not in held and not any(
+                      k in ln for k in _RESHADE_FIRM + _RESHADE_ALSO),
+                  lambda ln: ln not in held and not any(
+                      k in ln for k in _RESHADE_FIRM),
                   lambda ln: True):
         while len(lines) > n or len("\n".join(lines)) > budget:
-            i = next((i for i, ln in enumerate(lines) if spare(ln)), None)
+            # one occurrence of each pinned line stays (the last: identical
+            # lines are the same text, and only one of them is the newest)
+            keep_at = {max(j for j, ln in enumerate(lines) if ln == s)
+                       for s in pinned if s in lines}
+            i = next((i for i, ln in enumerate(lines)
+                      if i not in keep_at and spare(ln)), None)
             if i is None:
                 break
             del lines[i]
@@ -107,6 +123,20 @@ def _opti_kind(ln: str) -> str:
     of finished pictures, #168 #311)."""
     if "forwarder loaded" in ln:
         return "forwarder"
+    # Lines _analyse_optiscaler decides on that are not DLSS-NR's own: the
+    # report has to carry them, or the replay cannot see what the window
+    # saw (#768 lost its failed Present this way).
+    if re.search(r"Original present result:\s*(?!0)[0-9A-Fa-f]{8}", ln):
+        return "present"
+    if "present failed" in ln.lower():
+        return "presentfail"
+    if "[writeMiniDump] Exception detected" in ln:
+        return "dump"
+    if "Vulkan is creating swapchain" in ln:
+        return "vulkan"
+    # whether OptiScaler saw the game's FSR / XeSS calls (_check_inputs)
+    if any(k in ln for k in model._INPUT_SEEN + model._INPUT_NEVER):
+        return "input"
     if not ("DLSS-NR" in ln or "dlssnr" in ln.lower()):
         return ""
     if re.search(r"DlssNr\.\w+:", ln):
@@ -128,6 +158,8 @@ _FEED_KINDS = (("attached", "attached."), ("provider", "DLSS5_MV_PROVIDER="),
                ("depth", "Depth probe"), ("spawned", "host spawned"),
                ("connected", "host connected"), ("building", "building: "),
                ("fault", " stack, by module (innermost first):"),
+               # the other half of the driver-fault rule (#917)
+               ("raised", "evaluate raised"),
                # feeder 1.18.0-beta: NGX's own result and the helper mode
                ("ngxresult", "FeatureInitResult"),
                ("inprocess", "would not set DLSS up inside this game's process"),
@@ -251,14 +283,27 @@ def _presence(install_dir: Path, man: dict, route: str, game_root=None) -> list[
             reg = None
         extra.append("- ReShade OpenXR layer (VR): "
                      + ("registered" if reg else "NOT REGISTERED - install again"))
+        if man.get("vr_headset") and not man.get("proxy"):
+            extra.append("- VR headset mode: on (no proxy DLL; ReShade only in the "
+                         "headset, never in the window on the monitor)")
     if proxy == VULKAN_LAYER:
         # Not a file, so it cannot be looked for in the folder. It used to be
         # reported as "MISSING" here, which sent people hunting through their
         # antivirus quarantine for a file that never existed.
         any_layer, mine = model._layer_state(man)
         bits = 32 if man.get("bitness") == 32 else 64
+        # Which list: a game started as administrator reads only the
+        # machine's, and the report is where the next reader finds out
+        # whether that was ever written (#562).
+        try:
+            from .. import vulkan as _vk
+            where = (" (for this user and on the machine's list)"
+                     if _vk.reaches_elevated(bits == 64)
+                     else " (for this user only)")
+        except Exception:
+            where = ""
         extra.append(f"- ReShade {bits}-bit Vulkan layer: "
-                     + ("registered" if mine else
+                     + ("registered" + where if mine else
                         "NOT REGISTERED"
                         + (" (another ReShade layer is, for the other "
                            "architecture)" if any_layer else "")))
@@ -306,7 +351,7 @@ def _presence(install_dir: Path, man: dict, route: str, game_root=None) -> list[
         from .. import reshade_ini as _ini2
         st = _ini2.addon_state(install_dir)
         if st and route in ("native", "bridge", "feeder"):
-            extra.append(f"- DLSS 5 add-on switch: "
+            extra.append("- DLSS 5 add-on switch: "
                          + (f"{_ini2.ADDON_SWITCH}={st['switch']}"
                             if st.get("switch") is not None else
                             f"no [{_ini2.ADDON_SECTION}] line in ReShade.ini"))
@@ -381,7 +426,9 @@ def _presence(install_dir: Path, man: dict, route: str, game_root=None) -> list[
         extra.append("- optiscaler build: "
                      + (str(man.get("opti_build") or "") or "Dagherbou")
                      + (f" ({_otag})" if _otag else ""))
-    else:
+    elif route != "foveated" and not (route == "amd"
+                                      and (install_dir / "OptiScaler.ini").is_file()):
+        # (the foveated route and amd's OptiScaler plugin install no ReShade)
         names.append("ReShade.ini")
     names += _dxvk_files(man)
     # DXVK's own log beside the game is the proof it ran - the one thing
@@ -403,8 +450,30 @@ def _presence(install_dir: Path, man: dict, route: str, game_root=None) -> list[
     # On the 32-bit feeder route the DLSS runtimes live in host64/ beside the
     # helper, not next to the game - looking for them in the folder reported
     # "nvngx_dlssnr.dll: MISSING" on installs that were perfectly fine.
-    if man.get("bitness") == 32 and route == "feeder":
+    if route == "feeder" and (man.get("bitness") == 32 or man.get("feed_helper")):
         names.append("host64/nvngx_dlssnr.dll")
+    elif route == "uplift":
+        # its runtime is in its own folder; one beside the exe is moved aside
+        names += ["GITC-Uplift/nvngx_dlssnr.dll", "gitc-uplift-helper64.exe",
+                  "reshade-shaders/Shaders/Uplift.fx",
+                  "reshade-shaders/Shaders/UpliftMask.fx"]
+    elif route == "foveated":
+        # CheekyFoveatedDLSS: its loader, its folder, the NR runtime and logs
+        # (the loader is the record's proxy, listed above)
+        names += ["CheekyFoveatedDLSS/CheekyFoveatedDLSSHost.dll",
+                  "CheekyFoveatedDLSS/CheekyFoveatedDLSSRuntime.dll",
+                  "CheekyFoveatedDLSS/CheekyFoveatedDLSS.ini",
+                  "nvngx_dlssnr.dll", "CheekyFoveatedDLSS-Loader.log",
+                  "CheekyFoveatedDLSS/CheekyFoveatedDLSS-Host.log"]
+    elif route == "amd":
+        # DLSSNR-AMD: no NVIDIA runtime at all; its config, its model and
+        # whichever loader the install picked
+        names += ["dlssnr-amd.ini", "dxgi.dll",
+                  "dlssnr-amd/CC_SMALL_FP8.bin", "dlssnr-amd.log"]
+        names += (["OptiScaler.ini", "OptiScaler/plugins/dlssnr-amd.asi"]
+                  if (install_dir / "OptiScaler.ini").is_file() else
+                  ["dlssnr_amd.addon64" if man.get("bitness") != 32
+                   else "dlssnr_amd.addon32"])
     else:
         names.append("nvngx_dlssnr.dll")
     prov = None
@@ -426,6 +495,16 @@ def _presence(install_dir: Path, man: dict, route: str, game_root=None) -> list[
         names.append("reshade-shaders/Shaders/" + _inst.STANDALONE_FX)
         prov = _inst.VORT_FX
         names.append("reshade-shaders/Shaders/" + prov)
+    # The in-game probe (3.0): its add-on where the install recorded one, and
+    # whether a heartbeat is there - the zip carries what it held.
+    from .. import probe as _probe
+    names += [f.replace("\\", "/") for f in (man.get("files") or []) if isinstance(f, str)
+              and f.replace("\\", "/").rsplit("/", 1)[-1].lower() in _probe.ADDONS]
+    if (install_dir / _probe.HEARTBEAT).is_file():
+        extra.append(f"- {_probe.HEARTBEAT}: present ("
+                     + ("written since the install"
+                        if _fresh(install_dir / _probe.HEARTBEAT, _installed_at(install_dir))
+                        else "from before the install") + ")")
     out = []
     for n in dict.fromkeys(names):
         state = "present" if (install_dir / n).is_file() else "MISSING"
@@ -499,6 +578,21 @@ def _work_area(install_dir, route: str, game=None) -> str:
         return ""
 
 
+def _contract(install_dir, route: str) -> str:
+    """"- bridge contract: synthetic" when the bridge was installed for a game
+    that ships no DLSS. The bridge's verdict reads this (it asks nothing of the
+    game then), and the report used to leave it out, so a replay said "turn
+    DLSS on" where the machine said otherwise (#862)."""
+    if route != "bridge" or not install_dir:
+        return ""
+    try:
+        man = _manifest(Path(install_dir))
+        return ("- bridge contract: synthetic\n"
+                if man.get("native_dlss") is False else "")
+    except Exception:
+        return ""
+
+
 # What the person answers in the report dialog (reportui.STARTED), in the
 # words the report prints them. The old template's "yes / no / it closed
 # itself", left untouched, is no answer at all.
@@ -548,8 +642,42 @@ def event_line(crash) -> str:
     return f"{crash.exe} faulted in {crash.module} {crash.code}".strip()
 
 
+def event_module(event: str) -> str:
+    """The module out of a report's "<exe> faulted in <module> <code>" line.
+
+    A module can be a whole path with spaces in it (#480), and the code can
+    be missing, so it is everything up to the code."""
+    m = re.search(r"faulted in (.+?)(?:\s+0x[0-9A-Fa-f]+)?\s*$", event or "")
+    return m.group(1).strip().replace("/", "\\").rsplit("\\", 1)[-1] if m else ""
+
+
+def refused_reason(install_dir) -> str:
+    """Why Windows would not list the game's modules on its last run since
+    the install ("the process is protected ..."), or "". For answered()."""
+    try:
+        from .. import watch
+        d = Path(install_dir)
+        return str(watch.last_sighting(d, _installed_at(d)).get("refused") or "")
+    except Exception:
+        return ""
+
+
+def anticheat_named(install_dir, folder=None) -> str:
+    """'nProtect GameGuard (GameGuard)' when an anti-cheat is beside the
+    game, or "". The same check the install warns with (core/anticheat)."""
+    try:
+        from .. import anticheat
+        d = Path(install_dir)
+        f = anticheat.detect(d, Path(folder) if folder else d)
+        if not f.present:
+            return ""
+        return f"{f.summary}, found: {', '.join(f.evidence[:3])}" if f.evidence else f.summary
+    except Exception:
+        return ""
+
+
 def answered(rep: Report, started: str, presence=(), kind: str = "game",
-             event: str = "") -> Report:
+             event: str = "", protected: str = "", anticheat: str = "") -> Report:
     """The verdict, corrected by what the person saw.
 
     `started` is their answer to "did the game start?" and `presence` the
@@ -565,8 +693,57 @@ def answered(rep: Report, started: str, presence=(), kind: str = "game",
     controls it does not have.
     """
     said = said_started(started)
-    if not said or not rep.verdict or kind == "video" \
-            or not any(n in rep.verdict for n in _LOOK_IN_GAME):
+    if not said or not rep.verdict or kind == "video":
+        return rep
+    look = any(n in rep.verdict for n in _LOOK_IN_GAME)
+    # The two anti-cheat answers below also replace "not run yet" (#1047:
+    # the game was started and its anti-cheat stopped it before any log).
+    # Only those: every other verdict without a look-in-game ask stands
+    # (nothing installed, a launcher, the install stopped).
+    not_run = rep.verdict.startswith(("Not run yet", "Not started since the install"))
+    blocked = said == NEVER_STARTED and not event_module(event) and (
+        "protected" in (protected or "").lower() or (anticheat or "").strip())
+    if not look and not (not_run and blocked):
+        return rep
+    # `protected` is the watcher's refusal reason. Windows refusing to show a
+    # process's modules because it is protected, and the person saying it
+    # never started, is an anti-cheat closing it over our files (#992:
+    # Endfield's ACE named dxgi.dll an "illegal hijack module"). Only
+    # "protected": a process that was still starting (#1047) is not that.
+    if "protected" in (protected or "").lower() and said == NEVER_STARTED \
+            and not event_module(event):
+        rep.findings = [f for f in rep.findings
+                        if not f.title.startswith(("You said", "Neural rendering was switched on"))
+                        and "graphics menu" not in f.detail]
+        rep.findings.insert(0, Finding(
+            BAD, "You said the game never started, and Windows would not let "
+                 "this tool look into its process.",
+            f"{protected[:1].upper()}{protected[1:]}. An anti-cheat does "
+            f"that, and so does a store build or a game started as "
+            f"administrator. If the game showed its own message naming one of "
+            f"the files here, its anti-cheat refused them, and no route of "
+            f"this tool gets past that. Press uninstall on the game's page."))
+        rep.verdict = ("The game is protected and stopped with our files in - "
+                       "most likely its anti-cheat. If it named one of our "
+                       "files, uninstall; no route gets past it.")
+        return rep
+    # An anti-cheat the install found beside the game, and a game that never
+    # started (#1047: HELLDIVERS 2's GameGuard, "anti cheat blocked the
+    # starting of the game"). A game that ran and then closed is not this.
+    if (anticheat or "").strip() and said == NEVER_STARTED and not event_module(event):
+        rep.findings = [f for f in rep.findings
+                        if not f.title.startswith(("You said", "Neural rendering was switched on"))
+                        and "graphics menu" not in f.detail]
+        rep.findings.insert(0, Finding(
+            BAD, f"You said the game never started, and it ships an "
+                 f"anti-cheat: {anticheat.strip()}.",
+            "An anti-cheat refuses files injected into the game's process, "
+            "and every route of this tool injects one. No route gets past "
+            "that. Press uninstall on the game's page and the game starts "
+            "as before; do not use this in an online game."))
+        rep.verdict = ("The game never started with our files in - its "
+                       "anti-cheat refuses them. Uninstall; no route gets "
+                       "past it.")
         return rep
     lines = [str(x).strip().lstrip("- ") for x in (presence or ())]
     swaps = [x.split(":", 1)[0] for x in lines if "updated on the dlss page" in x]
@@ -574,6 +751,16 @@ def answered(rep: Report, started: str, presence=(), kind: str = "game",
                     if "swapped to" in x and "backed up" in x]
     ran = rep.verdict.startswith("Working")
     steps = []
+    # Another mod's add-on ran in ReShade beside ours (#944: Prey Luma): it
+    # is the first thing to take out, before anything of ours.
+    beside = next((f.title.split(":", 1)[1].strip() for f in rep.findings
+                   if f.title.startswith(("Other ReShade add-ons are loaded:",
+                                          "Another DLSS hook was loaded beside ours:"))),
+                  "")
+    if beside:
+        steps.append(f"move {beside} out of the game folder first - ReShade "
+                     f"loads every add-on it finds there, this one is not "
+                     f"ours, and it ran beside ours - and start the game once")
     if swaps:
         steps.append(f"undo what the dlss page changed first - "
                      f"{', '.join(swaps[:3])} - with 'restore original' on "
@@ -607,7 +794,14 @@ def answered(rep: Report, started: str, presence=(), kind: str = "game",
                         f"{f.title} {f.detail}"))]
     rep.findings.insert(0, Finding(BAD, f"You said the game {what}.", detail))
     # Whole strings, so core/verdicts.py can stage them by their own words.
-    if ran and said == CLOSED_ITSELF:
+    mod = event_module(event)
+    if ran and said == CLOSED_ITSELF and event:
+        # Windows recorded the fault: it crashed, it did not close itself.
+        # The same words the window prints (ctl_game.crash_overrides), so a
+        # replay of the report says what the person saw (#749).
+        rep.verdict = ("It ran, and then the game crashed - Windows recorded "
+                       "the fault" + (f" in {mod}." if mod else "."))
+    elif ran and said == CLOSED_ITSELF:
         rep.verdict = ("Neural rendering ran, then the game closed itself - "
                        "see below for what to take out first.")
     elif ran:
@@ -649,6 +843,58 @@ def _start_lines(game) -> str:
     return out
 
 
+URL_MAX = 7800
+PASTE_FIRST = ("**The whole report is on your clipboard: click in this box, "
+               "press Ctrl+A, then Ctrl+V, then submit.** Below is only its "
+               "start.\n\n")
+
+
+# The clipboard did not take the report (gate 2.1.0: the link said it did).
+NO_PASTE_FIRST = ("**Only the start of the report fits here - attach the zip "
+                  "from 'save zip' in the tool.**\n\n")
+
+
+def issue_url(repo: str, title: str, body: str, limit: int = URL_MAX,
+              pasted: bool = True) -> tuple[str, bool]:
+    """(the new-issue link, whether the body had to be cut).
+
+    Over GitHub's URL cap the whole body goes on the clipboard, and the link
+    used to carry one line asking for the paste - two of the four reports
+    filed that way arrived with that line and nothing else (#751 #770). Now
+    the link carries the longest start of the report that fits (the header,
+    the diagnosis and the file list come first), under the instruction, so
+    an issue nobody pasted into still says what happened."""
+    from urllib.parse import quote
+    # A long game name in a non-Latin script costs nine characters a letter
+    # once quoted and would eat the room the report needs.
+    title = " ".join(str(title).split())[:120]
+    base = f"{repo}/issues/new?title={quote(title)}&body="
+    if len(base + quote(body)) <= limit:
+        return base + quote(body), False
+    first = PASTE_FIRST if pasted else NO_PASTE_FIRST
+    lines = body.splitlines(keepends=True)
+    lo, hi = 0, len(lines)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(base + quote(first + "".join(lines[:mid]))) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo:
+        return base + quote(first + "".join(lines[:lo])), True
+    # Not even the first line fits (a header with a long path in it): cut
+    # inside it. The link used to carry the paste instruction alone here,
+    # which is the empty report #751 and #770 arrived as.
+    lo, hi = 0, len(body)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(base + quote(first + body[:mid])) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return base + quote(first + body[:lo]), True
+
+
 def issue_body(version: str, gpu_name: str, sm, driver: str, game, route: str,
                last_diag, autopilot_tail: str, autopilot_log_path,
                install_dir, last_error: str = "", session_error: str = "",
@@ -679,7 +925,10 @@ def issue_body(version: str, gpu_name: str, sm, driver: str, game, route: str,
             last_diag = answered(copy.deepcopy(last_diag),
                                  str(answers.get("started") or ""), presence,
                                  str(getattr(game, "kind", "") or "game"),
-                                 event_line(crash))
+                                 event_line(crash),
+                                 refused_reason(d) if d is not None else "",
+                                 anticheat_named(d, getattr(game, "folder", None))
+                                 if d is not None else "")
         except Exception:
             pass
     if last_diag is not None:
@@ -712,11 +961,16 @@ def issue_body(version: str, gpu_name: str, sm, driver: str, game, route: str,
         f"{getattr(game, 'api', None) or '-'}"
         + (f" ({game.api_why})" if getattr(game, 'api_why', None) else "") + "\n"
         f"- route: {route or '-'}\n"
+        # What the install saw beside the game (#1047): the replay and the
+        # reply read it from here, the person's "it never started" with it.
+        + (f"- anti-cheat: {ac}\n" if (ac := anticheat_named(
+            install_dir, getattr(game, "folder", None))) else "")
         # The work area the add-on itself was told to use. Every number the
         # tool prints about what the session cost is worked out from this,
         # and a report about one of those numbers used to arrive without
         # it - so neither the reply nor the replay could reproduce a line.
         + _work_area(install_dir, route, game)
+        + _contract(install_dir, route)
         # What Windows recorded, when there is one: the faulting module is
         # the most useful line a "the game closed itself" report can carry,
         # and nobody was attaching it because nobody knew to look.
@@ -762,7 +1016,19 @@ def issue_body(version: str, gpu_name: str, sm, driver: str, game, route: str,
     if route == "optiscaler":
         parts.append(_block("OptiScaler.log", _keyed_lines(opti, _opti_kind), 900))
     if route == "standalone":
-        parts.append(_block("standalone-dlssnr.log",
+        # One file for every game, and its lines carry no date: one written
+        # before this install is another game's, and #787 printed Dread
+        # Delusion's session under Forza Horizon 3 with nothing to say so.
+        title = "standalone-dlssnr.log"
+        try:
+            since = _installed_at(d) if d is not None else 0.0
+            sa = model.STANDALONE_LOG
+            if since and sa.is_file() and not _fresh(sa, since):
+                title += (" (last written " + datetime.fromtimestamp(sa.stat().st_mtime)
+                          .strftime("%d %b %H:%M") + ", before this install - not this game's)")
+        except (OSError, ValueError):
+            pass
+        parts.append(_block(title,
                             _keyed_lines(_tail(model.STANDALONE_LOG, TAIL_STANDALONE),
                                          _standalone_kind), 900))
     if route == "remix" and d is not None:
@@ -780,6 +1046,34 @@ def issue_body(version: str, gpu_name: str, sm, driver: str, game, route: str,
             nr_lines = (["(no DLSS-NR line in this log - its last lines:)"]
                         + _last_lines(rtx_log, 8))
         parts.append(_block("remix-dxvk.log", nr_lines, 1200))
+    if route == "foveated" and d is not None:
+        # CheekyFoveatedDLSS's own logs: the lines its reader uses, else
+        # the last few. One block per log that exists, named by its file.
+        from .routes import FOV_DIR, FOV_KEEP, FOV_LOADER_LOG, FOV_LOGS
+        shown = 0
+        for n, p in [(FOV_LOADER_LOG, d / FOV_LOADER_LOG)] + [
+                (n, q) for n in FOV_LOGS for q in (d / FOV_DIR / n, d / n)]:
+            text = _tail(p)
+            if not text.strip():
+                continue
+            lines = _last_lines(text, 12, lambda ln: any(w in ln.lower() for w in FOV_KEEP))
+            if not lines:
+                lines = (["(none of the lines this tool reads - its last lines:)"]
+                         + _last_lines(text, 6))
+            parts.append(_block(n, lines, 900))
+            shown += 1
+        if not shown:
+            parts.append(_block("CheekyFoveatedDLSS logs",
+                                ["(no log beside the game or in CheekyFoveatedDLSS/)"], 200))
+    if route == "amd" and d is not None:
+        # DLSSNR-AMD's own log: the lines its reader uses, else the last few
+        from .. import amdnr as _amd
+        text = _tail(d / _amd.LOG)
+        lines = _last_lines(text, 12, lambda ln: any(w in ln for w in _amd.LOG_KEEP))
+        if not lines and text.strip():
+            lines = (["(none of the lines this tool reads - its last lines:)"]
+                     + _last_lines(text, 6))
+        parts.append(_block(_amd.LOG, lines or [f"(no {_amd.LOG} beside the game)"], 900))
     if last_error:
         parts.append(f"\n**Last error**\n```\n{last_error[-900:]}\n```\n")
     elif session_error:

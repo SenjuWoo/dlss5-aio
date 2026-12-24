@@ -107,7 +107,9 @@ class Lookout:
             jobs = dict(self._folders)
         if not jobs:
             return
-        ps = watch.procs()
+        # No parents in there: a game started from elsewhere by a launcher in
+        # the folder counts only while that launcher runs, which is seen here.
+        ps = watch.paths()
         now = time.monotonic()
         for key, job in jobs.items():
             try:

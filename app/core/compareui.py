@@ -16,11 +16,11 @@ from pathlib import Path
 import tkinter as tk
 
 from . import compare
+from .i18n import t, tn
 from .ui import theme as T
 from .ui import win as W
 from .ui.kit import Kit
 
-TOGGLE_KEY = "F6"
 _FIT_DELAY_MS = 120
 
 
@@ -39,7 +39,7 @@ class CompareWindow:
         self.install_dir = Path(install_dir)
         self.game_name = game_name
         self.win = tk.Toplevel(parent)
-        self.win.title(f"before / after - {game_name}")
+        self.win.title(f"{t('btn.before_after')} - {game_name}")
         self.win.configure(bg=T.BG)
         # Not more than the screen has: at 300% px(420) is 1260 on a
         # 1080-tall panel and the window could not be shrunk to fit.
@@ -55,7 +55,7 @@ class CompareWindow:
 
         self.files: list[Path] = []
         self.shots: list[Path] = []          # [left, right] when paired
-        self.labels = ["DLSS 5 off", "DLSS 5 on"]
+        self.labels = [t("cmp.off"), t("cmp.on")]
         self._full: list = [None, None]      # decoded originals
         self._shown: list = [None, None]     # subsampled copies on canvas
         self._text: list = [("", "", ""), ("", "", "")]   # head, file, when
@@ -126,23 +126,23 @@ class CompareWindow:
         bh, gap = T.px(36), T.px(8)
         x = width - pad
         buttons = (
-            ("refresh", "refresh", self.refresh, True),
-            ("open folder", "folder",
+            ("refresh", t("cmp.refresh"), "refresh", self.refresh, True),
+            ("folder", t("btn.open_folder"), "folder",
              lambda: _open_folder(compare.save_path(self.install_dir)), True),
-            ("export png", "save", self._export, self._can["export"]),
-            ("swap", "compare", self._swap, self._can["swap"]),
+            ("export", t("cmp.export"), "save", self._export, self._can["export"]),
+            ("swap", t("cmp.swap"), "compare", self._swap, self._can["swap"]),
         )
         made = {}
-        for label, glyph, cmd, on in buttons:
-            bw = T.width(label, T.mono(10)) + T.px(58)
+        for name, label, glyph, cmd, on in buttons:
+            bw = k.button_width(label, glyph, 10)
             x -= bw
-            made[label] = k.button(x, mid - bh / 2, bw, label, cmd, glyph=glyph,
+            made[name] = k.button(x, mid - bh / 2, bw, label, cmd, glyph=glyph,
                                    h=bh, enabled=on, size=10)
             x -= gap
-        self.btn_swap, self.btn_export = made["swap"], made["export png"]
-        title_f = T.mono(14, True)
-        k.text(pad, mid, "before / after", T.TEXT, 14, True)
-        nx = pad + T.width("before / after", title_f) + T.px(16)
+        self.btn_swap, self.btn_export = made["swap"], made["export"]
+        title = t("btn.before_after")
+        k.text(pad, mid, title, T.TEXT, 14, True)
+        nx = pad + T.width(title, T.mono(14, True)) + T.px(16)
         room = x - nx - T.px(12)
         if room > T.px(30):
             k.text(nx, mid + T.px(2), T.fit(self.game_name, T.mono(10), room), T.MUTED, 10)
@@ -175,20 +175,8 @@ class CompareWindow:
     def _show_help(self) -> None:
         key = compare.screenshot_key(self.install_dir)
         n = len(self.files)
-        why = ("no screenshots found yet" if n == 0 else
-               f"{n} screenshot{'s' if n != 1 else ''} found, but none two "
-               f"taken within {compare.PAIR_WINDOW // 60} minutes of each other")
-        self.help_text.config(text=(
-            f"{why}\n\n"
-            f"how to make a pair:\n"
-            f"   1. in the game, switch neural rendering off (F6 on the feeder, F5 on native and bridge)\n"
-            f"   2. press {key} - ReShade saves a screenshot\n"
-            f"   3. switch it back on\n"
-            f"   4. press {key} again, then hit refresh here\n\n"
-            f"screenshots land in:\n   {compare.save_path(self.install_dir)}\n\n"
-            f"the screenshot key and folder are ReShade's own - change them "
-            f"in ReShade's overlay under settings.\n"
-            f"set the format to PNG there; this window cannot decode JPG or BMP."))
+        why = t("cmp.none") if n == 0 else tn("cmp.no_pair", n, minutes=compare.PAIR_WINDOW // 60)
+        self.help_text.config(text=why + "\n\n" + t("cmp.how", key=key, folder=compare.save_path(self.install_dir)))
         self.help.grid()
         self._enable("swap", False)
         self._enable("export", False)
@@ -216,9 +204,7 @@ class CompareWindow:
         self._enable("swap", True)
         self._enable("export", both_png)
         self.status.config(text=(
-            f"{len(self.files)} screenshots in {compare.save_path(self.install_dir)}"
-            f"   -   the two newest, {int(gap)} s apart. "
-            f"not sure which is which? swap."))
+            tn("cmp.found", len(self.files), folder=compare.save_path(self.install_dir), gap=int(gap))))
 
     # ------------------------------------------------------------- drawing
     def _on_configure(self, _e=None) -> None:
@@ -257,8 +243,7 @@ class CompareWindow:
                 if self.shots:
                     cv.create_text(cx, cy, fill=T.DIM, font=T.mono(10),
                                    justify="center",
-                                   text="png only - set ReShade to PNG\n"
-                                        "(overlay > settings > screenshot format)")
+                                   text=t("cmp.png_only"))
                 continue
             f = max(math.ceil(img.width() / cw), math.ceil(img.height() / ch), 1)
             shown = img.subsample(f, f) if f > 1 else img
@@ -279,7 +264,7 @@ class CompareWindow:
             return
         a, b = self.shots
         self._enable("export", False)
-        self.status.config(text="writing combined png...")
+        self.status.config(text=t("cmp.writing"))
 
         # The copy is pure C but can still take a second on 4K shots; a
         # frozen button reads as a crash, so tell the user and work after
@@ -290,9 +275,9 @@ class CompareWindow:
                 # Resolve the free name when this Tk job runs, after any other window's export.
                 out = compare.export_name(self.install_dir)
                 compare.export_side_by_side(a, b, out, master=self.win)
-                self.status.config(text=f"saved {out.name} next to the screenshots")
+                self.status.config(text=t("cmp.saved", file=out.name))
             except (tk.TclError, OSError) as e:
-                self.status.config(text=f"export failed: {e}")
+                self.status.config(text=t("cmp.failed", error=e))
             finally:
                 try:
                     self._enable("export", True)

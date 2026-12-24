@@ -19,7 +19,6 @@ import tempfile
 import threading
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -110,6 +109,7 @@ _RHI_CONTENT = {
     ("dlssd", "310.9.16"): (79669360, "7006c3a729276e876e06a97c6262672a1be96a58d69b0e85877f911146b98fbe"),
 }
 _CATALOG: dict | None = None
+_UNREAD: set[str] = set()       # who did not answer the last refresh
 _LIVE_TRIED = False
 
 
@@ -120,7 +120,7 @@ def live_first() -> bool:
     DLSS5_AIO_OFFLINE=1 turns it off (the tests set it); a failed ask keeps the pins.
     """
     global _LIVE_TRIED
-    if _LIVE_TRIED or os.environ.get("DLSS5_AIO_OFFLINE"):
+    if _LIVE_TRIED or net.offline():
         return False
     _LIVE_TRIED = True
     return True
@@ -269,15 +269,32 @@ def _refresh_family(family: str, items: list) -> dict | None:
     return _rhi_build(family, version, size, digest)
 
 
+def unread() -> list[str]:
+    """The publishers the last refresh could not read; for those the catalog
+    has the builds this version shipped with, and a newer one may exist."""
+    return sorted(_UNREAD)
+
+
+def _missed(who: str, what: str, exc: Exception) -> None:
+    _UNREAD.add(who)
+    log.write(f"runtime catalog {what}: {exc}; keeping verified pins", "warn")
+
+
 def catalog(refresh: bool = False, patient: bool = False) -> dict:
     """Return detached catalog entries; a failed refresh preserves known pins.
 
     `patient` is the refresh a run makes by itself: it accepts the publishers' head
     commits as read within ASK_AGAIN_AFTER rather than spend API requests on them.
     """
+    from concurrent.futures import ThreadPoolExecutor
     global _CATALOG
     if _CATALOG is None:
         _CATALOG = _pinned()
+    if refresh:
+        _UNREAD.clear()
+        if net.offline():
+            _UNREAD.add("offline")
+            refresh = False
     if refresh:
         _refresh_publishers(ASK_AGAIN_AFTER if patient else 0)
         try:
@@ -295,9 +312,9 @@ def catalog(refresh: bool = False, patient: bool = False) -> dict:
                             rows = [row for row in rows if row["label"] != entry["label"]]
                             _CATALOG[family] = sorted(rows + [entry], key=_order, reverse=True)
                     except Exception as exc:
-                        log.write(f"runtime catalog {family}: {exc}; keeping verified pins", "warn")
+                        _missed("NVIDIA", family, exc)
         except Exception as exc:
-            log.write(f"runtime catalog refresh: {exc}; keeping verified pins", "warn")
+            _missed("NVIDIA", "refresh", exc)
     return copy.deepcopy(_CATALOG)
 
 
@@ -487,14 +504,14 @@ def _refresh_publishers(max_age: float = 0) -> None:
                 continue
             files = _listing(repo, head, set(info["folders"].values()))
         except Exception as exc:
-            log.write(f"runtime catalog {repo}: {exc}; keeping verified pins", "warn")
+            _missed(repo.split("/")[0], repo, exc)
             continue
         # loaders first: an upscaler's `requires` names the loader of its own commit
         for family in sorted(info["folders"], key=lambda f: f != "fsr_loader"):
             try:
                 _take_publisher_build(repo, head, family, files.get(info["folders"][family] + FILE_OF[family]))
             except Exception as exc:
-                log.write(f"runtime catalog {family}: {exc}; keeping verified pins", "warn")
+                _missed(repo.split("/")[0], family, exc)
 
 
 def resolve(build: dict, family: str, progress=None) -> Path:

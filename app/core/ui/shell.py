@@ -1,4 +1,4 @@
-"""The window around the pages: rail, scrolling content, banner, log drawer,
+"""The window around the pages: the ruler bar, scrolling content, banner, log drawer,
 status line, toasts and dialogs.
 
 Pages are objects with `draw(width)`; the shell calls it on show and again
@@ -7,20 +7,56 @@ never a pile of widgets that drift out of step with it.
 
 Order of closing, everywhere: an open menu or panel (the kit's layers), then
 the log drawer, then the page's own back. Esc walks that order one step per
-press; the rail and the back arrow jump over it.
+press; the bar and the back arrow jump over it.
 """
 from __future__ import annotations
 
+import functools
+import re
 import time
 import tkinter as tk
+import tkinter.font as tkfont
+from types import SimpleNamespace
 
-from .. import log, prefs, update
+from .. import log, prefs, systools
 from . import theme as T
 from . import win
+from ..i18n import t, t_in
 from .kit import Kit, Layer
-from .motion import Motion, ink_on, mix
+from .motion import Motion, mix
 
 TITLE = "DLSS 5 AIO"
+
+
+class LiveText(str):
+    """Words that can be said again once the language has changed:
+    `LiveText(lambda: t("status.ready"))`. A plain string to everything else."""
+
+    def __new__(cls, words):
+        made = super().__new__(cls, words())
+        made.words = words
+        return made
+
+
+def again(text):
+    """The same words in the language the window has now."""
+    return LiveText(text.words) if isinstance(text, LiveText) else text
+
+
+@functools.lru_cache(maxsize=None)
+def _shape(key: str) -> re.Pattern:
+    parts = re.split(r"\{(\w+)\}", t_in("en", key))
+    return re.compile("".join(f"(?P<{x}>.+?)" if i % 2 else re.escape(x) for i, x in enumerate(parts)), re.S)
+
+
+def from_engine(text: str, keys) -> str:
+    """A line the engine prints, in the window's language: the first of `keys`
+    whose English text it is. A line none of them knows stays as it came."""
+    for key in keys:
+        hit = _shape(key).fullmatch(str(text))
+        if hit:
+            return t(key, **hit.groupdict())
+    return text
 
 
 class Page:
@@ -37,6 +73,15 @@ class Page:
         """Draw at this width; return the content height."""
         return 0
 
+    def under_title(self, text: str, x: int, y: int, room: int) -> int:
+        """The muted line under a page's title, in as many lines as it needs;
+        how far that moves the rest of the page down."""
+        lines = T.wrap(text, T.mono(10), room, 3)
+        for i, line in enumerate(lines):
+            self.c.create_text(x, y + i * T.px(20), text=line, font=T.mono(10), fill=T.MUTED, anchor="w",
+                               tags=("page",))
+        return T.px(20) * (len(lines) - 1)
+
     def shown(self) -> None:
         pass
 
@@ -46,11 +91,59 @@ class Page:
     def back(self) -> bool:
         return False
 
+    def scrolled(self) -> None:
+        """The view moved, or changed its height."""
+
     def key(self, e) -> bool:
         return False
 
 
+_GEOMETRY = re.compile(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
+
+
+def _restore(root: tk.Tk, sw: int, sh: int) -> bool:
+    """Put the window back the way it was closed (#641: it opened maximised
+    every time, across the whole of a 32:9 display). True when it should be
+    maximised - which is also the answer when nothing was remembered.
+
+    LIMITS: the size is kept only while it fits the desktop, and the place
+    only while the title bar would still be on it - a display that was
+    unplugged since must not leave the window where nobody can reach it."""
+    was = prefs.get("window")
+    if not isinstance(was, dict):
+        return True
+    try:
+        w, h, x, y = (int(was[k]) for k in ("w", "h", "x", "y"))
+        vx, vy = root.winfo_vrootx(), root.winfo_vrooty()
+        vw, vh = max(sw, root.winfo_vrootwidth()), max(sh, root.winfo_vrootheight())
+    except (KeyError, TypeError, ValueError, OverflowError, tk.TclError):
+        return bool(was.get("zoomed", True))
+    if 200 <= w <= vw and 200 <= h <= vh:
+        reachable = vx <= x + w - 120 and x + 120 <= vx + vw and vy <= y and y + 40 <= vy + vh
+        root.geometry(f"{w}x{h}+{x}+{y}" if reachable else f"{w}x{h}")
+    return bool(was.get("zoomed", False))
+
+
 class Shell:
+    def remember_window(self) -> None:
+        """Called as the window closes. A minimised or hidden window says
+        nothing about where it belongs, and a maximised one keeps the size it
+        had before, for the day it is restored."""
+        try:
+            state = self.root.state()
+            at = _GEOMETRY.fullmatch(self.root.geometry())
+        except tk.TclError:
+            return
+        if state not in ("normal", "zoomed"):
+            return
+        was = prefs.get("window")
+        now = dict(was) if isinstance(was, dict) else {}
+        now["zoomed"] = state == "zoomed"
+        if state == "normal" and at:
+            now.update(zip(("w", "h", "x", "y"), map(int, at.groups())))
+        if now != was:
+            prefs.set_("window", now)
+
     def __init__(self, root: tk.Tk):
         self.root = root
         root.title(TITLE)
@@ -61,7 +154,8 @@ class Shell:
         root.geometry(f"{min(T.px(1400), int(sw * 0.95))}x{min(T.px(900), int(sh * 0.9))}")
         root.minsize(min(T.px(900), int(sw * 0.6)), min(T.px(620), int(sh * 0.5)))
         try:
-            root.state("zoomed")
+            if _restore(root, sw, sh):
+                root.state("zoomed")
         except tk.TclError:
             pass
 
@@ -89,8 +183,14 @@ class Shell:
         self.pages: dict[str, Page] = {}
         self.page: Page | None = None
         self.history: list[str] = []
-        self.content_h = 0
+        self.content_h = 0            # what can be scrolled: the page, or the view when that is higher
+        self.page_h = 0               # what the page drew
+        self.scrolls: dict[str, float] = {}     # page -> where it was left
+        self.busy_stop = None
+        self.ring = None              # the control the keyboard is on: (kit, tag, its name)
         self._resize_job = None
+        self._dpi_job = None
+        self._dpi = win.window_dpi(root)
         self._last_w = 0
         self.status_text = "ready"
         self.busy_text = ""
@@ -98,6 +198,10 @@ class Shell:
         self.watching = None          # (on, label) from the controller
         self.on_watch = None
         self.on_help = None           # list of (label, cmd) for the help menu
+        self.on_palette = None        # list of palette.Item for Ctrl+K
+        self.on_language = None       # opens the language menu (the What's new card's "choose")
+        self.palette = None           # the Ctrl+K palette on screen, if any
+        self.whats_new = None         # the What's new card on screen, if any
         self.log_open = False
         self.dialog: "Dialog | None" = None      # the question on screen, if any
 
@@ -105,14 +209,22 @@ class Shell:
         self.content.bind("<Configure>", self._configured)
         self.rail_c.bind("<Configure>", lambda _e: self.draw_rail())
         self.bottom_c.bind("<Configure>", lambda _e: self.draw_bottom())
+        self.banner_c.bind("<Configure>", self._banner_width)
         root.bind_all("<MouseWheel>", self._wheel, add="+")
+        try:
+            root.bind_all("<TouchpadScroll>", self._touchpad, add="+")
+        except tk.TclError:
+            pass                                # Tk 8.6: a touchpad arrives as the wheel there
+        root.bind("<Tab>", lambda e: self._tab(e, 1))
+        root.bind("<Shift-Tab>", lambda e: self._tab(e, -1))
+        root.bind("<ButtonPress-1>", lambda _e: self._ring_off(), add="+")
         root.bind("<Escape>", self._escape)
         root.bind("<BackSpace>", self._backspace)
         # a question that is open follows the window and comes back to the
         # front with it. Bound once, here: a dialog that bound its own had to
         # take them off again, and unbinding one handler takes all of them
         # with it on the Python the release is built with.
-        root.bind("<Configure>", lambda _e: self.dialog and self.dialog._place(), add="+")
+        root.bind("<Configure>", self._window_moved, add="+")
         root.bind("<FocusIn>", lambda _e: self.dialog and self.dialog._front(), add="+")
         # The window closing is an answer to whatever it was asking. Without
         # it the question's wait has no writer left: quitting from the tray
@@ -120,6 +232,10 @@ class Shell:
         # ever, and every later launch then met the "already open" guard.
         root.bind("<Destroy>", lambda e: self._answer_dialog() if e.widget is root else None, add="+")
         root.bind("<Control-h>", lambda e: None if self._in_text(e) else self.home())
+        # Ctrl+K from anywhere, a search box included; a second one closes it
+        root.bind("<Control-k>", self._ctrl_k)
+        self.kit.ctrl_k = self._ctrl_k
+        root.bind("<Control-K>", self._ctrl_k)
         root.bind("<KeyPress>", self._key, add="+")
 
     # ============================================================ pages
@@ -130,7 +246,10 @@ class Shell:
         page = self.pages[name]
         self.kit.close_all()
         self.kit._hide_tip()
+        # back from a game to the place in the library it was opened from
+        back = self.scrolls.pop(name, 0) if self.page is not None and self.page.name == "game" else 0
         if self.page is not None and self.page is not page:
+            self.scrolls[self.page.name] = self.content.canvasy(0)
             self.page.hidden()
             if remember:
                 self.history.append(self.page.name)
@@ -138,6 +257,8 @@ class Shell:
         self.page = page
         self.content.yview_moveto(0)
         self.redraw()
+        if back > 0:
+            self.scroll_to(back)
         self.draw_rail()
         page.shown()
 
@@ -182,10 +303,17 @@ class Shell:
         items just drawn, then the kit's record of what is gone."""
         c = self.content
         view = max(1, c.winfo_height())
+        self.page_h = h
         self.content_h = max(h, view)
         c.configure(scrollregion=(0, 0, c.winfo_width(), self.content_h))
+        if c.canvasy(0) > self.content_h - view:
+            c.yview_moveto(max(0, self.content_h - view) / self.content_h)
+        if self.page is not None:
+            self.page.scrolled()
         self._raise_layers()
         self.kit.prune()
+        self._ring_back()
+        self._toast_follow()
         self._thumb()
 
     def _raise_layers(self) -> None:
@@ -196,8 +324,13 @@ class Shell:
         c.tag_raise("kit_tip")
 
     def _configured(self, e) -> None:
+        # a toast keeps its corner: a banner or the log opening under it cut
+        # its buttons off
+        self._toast_follow()
+        for layer in [x for x in self.kit.layers if x.tag.startswith("menu")]:
+            self.kit.remove(layer, animate=False)     # it was placed for the old size
         if abs(e.width - self._last_w) < 2 and self.page is not None:
-            self.set_height(self.content_h)
+            self.set_height(self.page_h)
             return
         self._last_w = e.width
         if self._resize_job:
@@ -237,7 +370,7 @@ class Shell:
             want = start + (target - start) * k
             if int(want - now):
                 self.content.yview_scroll(int(want - now), "units")
-            self._thumb()
+            self._moved()
         self.motion.run("scroll", 160, glide)
         return "break"
 
@@ -246,22 +379,187 @@ class Shell:
         return self.motion.busy("scroll") or time.monotonic() - getattr(self, "_wheel_at", 0.0) < 0.25
 
     def scroll_to(self, y: float) -> None:
-        view = self.content.winfo_height()
         self.content.yview_moveto(max(0, min(1, y / max(1, self.content_h))))
+        self._moved()
+
+    def _moved(self) -> None:
+        """The view is over another part of the page."""
+        if self.page is not None:
+            self.page.scrolled()
+        self._toast_follow()
         self._thumb()
 
+    def _touchpad(self, e):
+        """Two fingers on a precision touchpad. Tk 9 packs both distances into
+        one number and no longer sends wheel events for them, so the page did
+        not move at all."""
+        w = e.widget
+        if isinstance(w, tk.Text):
+            return None                      # the log scrolls itself
+        packed = int(getattr(e, "delta", 0) or 0)
+        dy = packed & 0xFFFF
+        dy -= 0x10000 if dy >= 0x8000 else 0
+        if not dy:
+            return None
+        top = self.kit.top()
+        if top is not None and hasattr(top, "wheel"):
+            self._pad = getattr(self, "_pad", 0) + dy
+            notch, self._pad = int(self._pad / 40), self._pad - int(self._pad / 40) * 40
+            for _ in range(abs(notch)):
+                top.wheel(SimpleNamespace(x_root=e.x_root, y_root=e.y_root, delta=notch))
+            return "break"
+        inside = w is self.content or (isinstance(w, tk.Misc) and str(w).startswith(str(self.content)))
+        view = self.content.winfo_height()
+        if not inside or self.content_h <= view:
+            return None
+        self.motion.stop("scroll")
+        self._wheel_at = time.monotonic()
+        self.kit._hide_tip()
+        self._scroll_px(-dy * T.px(90) / 120)
+        return "break"
+
+    def _scroll_px(self, by: float) -> None:
+        view = self.content.winfo_height()
+        self.scroll_to(max(0, min(self.content_h - view, self.content.canvasy(0) + by)))
+
     def _thumb(self) -> None:
+        """The scroll bar at the right edge: a thin mark, with a wider strip
+        around it to drag."""
         c = self.content
-        c.delete("thumb")
         view = c.winfo_height()
         if self.content_h <= view + 1:
+            c.delete("thumb")
             return
         top = c.canvasy(0)
         h = max(T.px(30), view * view / self.content_h)
         y = top + (view - h) * (top / (self.content_h - view))
-        x = c.winfo_width() - T.px(5)
-        c.create_rectangle(x, y + T.px(2), x + T.px(3), y + h - T.px(2), fill=T.LINE,
-                           outline="", tags="thumb")
+        x = c.canvasx(c.winfo_width())
+        if not c.find_withtag("thumb"):
+            c.create_rectangle(0, 0, 0, 0, fill="", outline="", tags=("thumb", "thumb_hit"))
+            c.create_rectangle(0, 0, 0, 0, fill=T.EDGE, outline="", tags=("thumb", "thumb_bar"))
+            c.tag_bind("thumb", "<Enter>", lambda _e: c.itemconfigure("thumb_bar", fill=T.MUTED))
+            c.tag_bind("thumb", "<Leave>", lambda _e: c.itemconfigure("thumb_bar", fill=T.EDGE))
+            c.tag_bind("thumb", "<Button-1>", self._thumb_grab)
+            c.tag_bind("thumb", "<B1-Motion>", self._thumb_drag)
+        c.coords("thumb_hit", x - T.px(14), y, x, y + h)
+        c.coords("thumb_bar", x - T.px(6), y + T.px(2), x - T.px(2), y + h - T.px(2))
+        c.tag_raise("thumb")
+
+    def _thumb_grab(self, e) -> None:
+        self.kit._handled = True
+        self.motion.stop("scroll")
+        self._grab = (e.y, self.content.canvasy(0))
+
+    def _thumb_drag(self, e) -> None:
+        view = self.content.winfo_height()
+        y0, top = self._grab
+        self.kit.down_at = time.monotonic()
+        room = view - max(T.px(30), view * view / self.content_h)
+        self.scroll_to(max(0, min(self.content_h - view, top + (e.y - y0) * (self.content_h - view) / max(1, room))))
+
+    # ============================================================ the monitor's scale
+    def _window_moved(self, e) -> None:
+        if self.dialog:
+            self.dialog._place()
+        if e.widget is self.root and self._dpi_job is None:
+            self._dpi_job = self.root.after(250, self._check_dpi)
+
+    def _check_dpi(self) -> None:
+        """A window dragged to a monitor with another scale is drawn again at
+        that monitor's size."""
+        self._dpi_job = None
+        now = win.window_dpi(self.root)
+        if now == self._dpi:
+            return
+        self._dpi = now
+        win.apply_scale(self.root)
+        self.kit.close_all()
+        self.rail_c.configure(height=T.px(self.BAR_H))
+        self.bottom_c.configure(height=T.px(34))
+        self.root.minsize(min(T.px(900), int(self.root.winfo_screenwidth() * 0.6)),
+                          min(T.px(620), int(self.root.winfo_screenheight() * 0.5)))
+        self.log_text.configure(font=T.data(9))
+        self.log_head.configure(height=T.px(34))
+        for page in self.pages.values():
+            if hasattr(page, "forget_cache"):
+                page.forget_cache()
+        self.draw_rail()
+        self.draw_bottom()
+        self._draw_banners()
+        self._draw_log_head()
+        self.redraw()
+
+    # ============================================================ keys
+    def _kits(self) -> list:
+        return [k for k in (self.rail_kit, self.banner_kit, self.kit, self.log_head_kit if self.log_open else None,
+                            self.bottom_kit) if k is not None]
+
+    def _tab(self, e, step: int):
+        """Tab goes through every control in reading order: the bar, a banner,
+        the page, the log, the bottom line."""
+        if self.dialog is not None or self.palette is not None:
+            return None
+        if isinstance(e.widget, tk.Text):
+            return None
+        kits = [self.kit] if self.kit.top() is not None else self._kits()
+        stops = [(k, tag) for k in kits for tag in k.stops()]
+        if not stops:
+            return "break"
+        if isinstance(e.widget, tk.Entry):
+            self.content.focus_set()            # out of the search box, on to the page
+            stop = next((i for i, (k, _t) in enumerate(stops) if k is self.kit), 0)
+            at = stop - (1 if step > 0 else 0)
+        elif self.ring and (self.ring[0], self.ring[1]) in stops:
+            at = stops.index((self.ring[0], self.ring[1]))
+        else:
+            # from the page first, where the work is
+            at = next((i for i, (k, _t) in enumerate(stops) if k is self.kit), 0) - (1 if step > 0 else 0)
+        self._ring_on(*stops[(at + step) % len(stops)])
+        return "break"
+
+    def _ring_on(self, kit, tag: str) -> None:
+        self._ring_off()
+        name = kit.registry.get(tag, ("", ""))
+        nth = [t for t in kit.stops() if kit.registry.get(t, ("", "")) == name].index(tag)
+        self.ring = (kit, tag, name, nth)
+        if kit is self.kit:
+            box = self.content.bbox(tag)
+            view = self.content.winfo_height()
+            top = self.content.canvasy(0)
+            if box and (box[1] < top + T.px(8) or box[3] > top + view - T.px(8)):
+                self.scroll_to(max(0, box[1] - view / 3))
+        kit.ring(tag)
+
+    def _ring_off(self) -> None:
+        if self.ring is not None:
+            self.ring[0].ring(None)
+            self.ring = None
+
+    def _ring_back(self) -> None:
+        """After a redraw: the same control has a new tag."""
+        if self.ring is None or self.ring[0] is not self.kit:
+            return
+        kit, tag, name, nth = self.ring
+        if not self.content.find_withtag(tag):
+            same = [t for t in kit.stops() if kit.registry.get(t, ("", "")) == name]
+            if not same:
+                self._ring_off()
+                return
+            tag = same[min(nth, len(same) - 1)]
+            self.ring = (kit, tag, name, nth)
+        kit.ring(tag)
+
+    def _ring_key(self, ks: str) -> bool:
+        """A key for the control with the ring."""
+        kit, tag = self.ring[0], self.ring[1]
+        if ks in ("Return", "KP_Enter", "space"):
+            kit.press(tag)
+            return True
+        thing = kit.objects.get(tag)
+        if ks in ("Left", "Right") and hasattr(thing, "nudge"):
+            thing.nudge(1 if ks == "Right" else -1)
+            return True
+        return False
 
     # ============================================================ keys
     def _answer_dialog(self) -> bool:
@@ -288,7 +586,12 @@ class Shell:
         if isinstance(e.widget, tk.Entry):
             return None                      # the field clears itself first
         self.kit._hide_tip()
-        if self.kit.top() is not None:
+        if self.ring is not None:
+            self._ring_off()
+            return "break"
+        if any(x.passive for x in self.kit.layers):
+            self._toast_out()
+        elif self.kit.top() is not None:
             self.kit.pop()
         elif self.log_open:
             self.toggle_log(False)
@@ -304,14 +607,70 @@ class Shell:
         return "break"
 
     def _key(self, e):
-        if self.page is not None and not self._in_text(e):
-            self.page.key(e)
+        if self.page is None or self._in_text(e):
+            return
+        top = self.kit.top()
+        if top is not None:
+            if hasattr(top, "key"):
+                top.key(e)
+            return
+        if self.ring is not None and self._ring_key(e.keysym):
+            return
+        if self.page.key(e):
+            return
+        view = self.content.winfo_height()
+        to = {"Prior": -0.9, "Next": 0.9, "Home": -1e6, "End": 1e6}.get(e.keysym)
+        if to is not None and self.content_h > view:
+            self._scroll_px(to * view)
+
+    def _ctrl_k(self, _e=None):
+        if self.dialog is None:
+            self.open_palette()
+        return "break"
+
+    # ============================================================ Ctrl+K, What's new
+    def open_palette(self) -> None:
+        """The search over pages, games, the game's actions and help. Open
+        already: closed (the second Ctrl+K)."""
+        if self.palette is not None:
+            self.close_palette()
+            return
+        from .palette import Palette
+        self.kit.close_all()
+        self.kit._hide_tip()
+        try:
+            items = list(self.on_palette() if callable(self.on_palette) else [])
+        except Exception:
+            log.exception("the palette's rows")
+            items = []
+        self.palette = Palette(self, items)
+
+    def close_palette(self) -> None:
+        p = self.palette
+        if p is not None and p.layer in self.kit.layers:
+            self.kit.remove(p.layer, animate=False)
+        self.palette = None
+
+    def show_whats_new(self) -> None:
+        from .palette import WhatsNew
+        self.close_whats_new()
+        self.kit.close_all()
+        self.whats_new = WhatsNew(self)
+
+    def close_whats_new(self) -> None:
+        w = self.whats_new
+        if w is None:
+            return
+        for layer in [x for x in self.kit.layers if x.tag == w.TAG]:
+            self.kit.remove(layer, animate=False)
+        self.whats_new = None
 
     # ============================================================ rail
     # A page's `rail` is its index here: "dlss" sits after the games it is about.
-    RAIL_ITEMS = (("library", "game", "games"), ("dlss", "chip", "runtimes"),
+    # (page, glyph, word): the word is the nav.* key, read when the bar is drawn.
+    RAIL_ITEMS = (("library", "game", "games"), ("dlss", "chip", "dlss"),
                   ("remix", "remix", "remix"),
-                  ("vr", "headset", "vr"))
+                  ("vr", "headset", "vr"), ("pc", "pc", "pc"))
     # The pages a person can take off the rail (#293). Games and dlss stay:
     # one is home, the other is where every game's DLSS files are.
     HIDEABLE = ("remix", "vr")
@@ -338,27 +697,61 @@ class Shell:
 
     def _rail_item_menu(self, page: str) -> None:
         self.kit.close_all()
-        self.rail_menu([(f"hide {page} from the sidebar",
+        self.rail_menu([(t("nav.hide", page=t("nav." + page)),
                          lambda: self.set_rail_hidden(page, True)),
-                        ("games > view > sidebar pages brings it back", lambda: None, False)],
+                        (t("nav.hide_back"), lambda: None, False)],
                        f"nav_{page}", T.px(440), max_rows=2)
 
     BAR_H = 64                       # the ruler bar's height, in 96-DPI px
+
+    # How the bar gives way when the words do not fit: (the product's name,
+    # words beside watch and help, padding round a page's word, its size).
+    BAR_FITS = ((True, True, 16, 11), (False, True, 16, 11), (False, False, 14, 11), (False, False, 8, 10))
+
+    @classmethod
+    def bar_fit(cls, w: int, words, side):
+        """The roomiest of BAR_FITS whose pages end before watch and help
+        begin, for a bar `w` px wide."""
+        for shape in cls.BAR_FITS:
+            name, sides, pad, size = shape
+            f = T.label(size)
+            need = T.px(24 + 34 + 24)                     # the mark and its air
+            if name:
+                need += T.width(TITLE, T.mono(12, True)) + T.px(28)
+            need += sum(T.width(x, f) + 2 * T.px(pad) + T.px(6) for x in words)
+            need += T.px(24 + 16) + sum((T.width(x, T.label(10)) if sides else 0) + T.px(40) for x in side)
+            if need <= w:
+                return shape
+        return cls.BAR_FITS[-1]
+
+    def _wait_for_release(self, kit, draw) -> bool:
+        """The bar is being pressed: draw it again once the button is up."""
+        if not kit.held():
+            return False
+        self.root.after(80, draw)
+        return True
 
     def draw_rail(self) -> None:
         """The bar across the top: the mark, the pages set on a ruler, then
         watch and help. The active page is a paper tag; the scale runs under
         all of it. (Named `rail` for the callers and tests that predate it.)"""
+        if self._wait_for_release(self.rail_kit, self.draw_rail):
+            return
         c = self.rail_c
         k = self.rail_kit
         c.delete("all")
+        self.content.delete("bar_hint")
         w = c.winfo_width()
         if w <= 1:                   # not laid out yet; <Configure> draws it again
             w = T.px(1280)
         h = T.px(self.BAR_H)
         active = self.RAIL_ITEMS[self.page.rail if self.page is not None else 0][0]
         hidden = self.rail_hidden()
-        shown = [it for it in self.RAIL_ITEMS if it[0] not in hidden]
+        # the words are read at draw time: a language switch redraws the bar
+        shown = [(page, t("nav." + word).upper()) for page, _glyph, word in self.RAIL_ITEMS if page not in hidden]
+        on, label = self.watching or (False, "watch off")
+        label, help_ = self.watch_label(label), t("nav.help")
+        with_name, with_sides, pad, size = self.bar_fit(w, [word for _p, word in shown], (label, help_))
         mid = T.px(28)
         # the scale: a hairline on the bar's lower edge with ticks rising from it
         k.ruler(0, w, h - T.px(1), colour=T.LINE, major_colour=T.DIM, down=False)
@@ -377,53 +770,90 @@ class Shell:
         if logo is not None:
             c.create_image(x, mid, image=logo, anchor="w", tags="logo")
             x += T.px(34) + T.px(12)
-        name = c.create_text(x, mid, text="DLSS 5 AIO", font=T.mono(12, True), fill=T.TEXT, anchor="w",
-                             tags="logo")
-        x = c.bbox(name)[2] + T.px(40)
-        for tag in ("logo",):
-            k.hover(tag)
-            k.on_click(tag, self._rail_nav("library"))
+        if with_name or logo is None:
+            name = c.create_text(x, mid, text=TITLE, font=T.mono(12, True), fill=T.TEXT, anchor="w", tags="logo")
+            x = c.bbox(name)[2] + T.px(28)
+        x += T.px(12)
+        k.hover("logo")
+        k.on_click("logo", self._rail_nav("library"))
         # the pages
-        f = T.label(11)
-        for page, _glyph, label in shown:
-            text = label.upper()
-            tw = T.width(text, f)
-            x1, x2 = x, x + tw + T.px(32)
+        f = T.label(size)
+        for page, word in shown:
+            x1, x2 = x, x + T.width(word, f) + 2 * T.px(pad)
             y1, y2 = mid - T.px(15), mid + T.px(15)
-            on = page == active
             tag = f"nav_{page}"
-            if on:
+            here = page == active
+            if here:
                 c.create_polygon(T.tag_points(x1, y1, x2, y2, T.px(7)), fill=T.PAPER, outline="", tags=tag)
             else:
                 c.create_rectangle(x1, y1, x2, y2, fill=T.RAIL, outline="", tags=tag)
-            t = c.create_text((x1 + x2) / 2, mid, text=text, font=f, fill=T.INK if on else T.MUTED, tags=tag)
-            if not on:
-                k.hover(tag, lambda t=t: c.itemconfigure(t, fill=T.TEXT),
-                        lambda t=t: c.itemconfigure(t, fill=T.MUTED))
-            else:
+            item = c.create_text((x1 + x2) / 2, mid, text=word, font=f, fill=T.INK if here else T.MUTED, tags=tag)
+            if here:
                 k.hover(tag)
+            else:
+                k.hover(tag, lambda item=item: c.itemconfigure(item, fill=T.TEXT),
+                        lambda item=item: c.itemconfigure(item, fill=T.MUTED))
             k.on_click(tag, self._rail_nav(page))
             if page in self.HIDEABLE:
                 k._bind(tag, "<Button-3>", lambda _e, page=page: self._rail_item_menu(page), role="menu")
             x = x2 + T.px(6)
         # watch and help, right-aligned
         right = w - T.px(24)
-        on, label = self.watching or (False, "watch off")
-        for tag, glyph, text, col, go in (
-                ("nav_help", "help", "help", T.MUTED, self.open_help),
+        for tag, glyph, word, col, go in (
+                ("nav_help", "help", help_, T.MUTED, self.open_help),
                 ("nav_watch", "eye", label, T.OK if on else T.MUTED, lambda: self.on_watch and self.on_watch())):
             lf = T.label(10)
-            tw = T.width(text, lf)
             x2 = right
-            x1 = x2 - tw - T.px(34)
+            x1 = x2 - (T.width(word, lf) if with_sides else 0) - T.px(34)
             c.create_rectangle(x1, mid - T.px(15), x2, mid + T.px(15), fill=T.RAIL, outline="", tags=tag)
-            g = k.glyph(x1 + T.px(14), mid, glyph, col, 11, tags=tag)
-            t = c.create_text(x1 + T.px(28), mid, text=text, font=lf, fill=col, anchor="w", tags=tag)
-            k.hover(tag, lambda g=g, t=t: [c.itemconfigure(i, fill=T.TEXT) for i in (g, t)],
-                    lambda g=g, t=t, col=col: [c.itemconfigure(i, fill=col) for i in (g, t)])
+            parts = [k.glyph(x1 + T.px(14), mid, glyph, col, 11, tags=tag)]
+            if with_sides:
+                parts.append(c.create_text(x1 + T.px(28), mid, text=word, font=lf, fill=col, anchor="w", tags=tag))
+
+            def enter(tag=tag, word=word, parts=parts):
+                for i in parts:
+                    c.itemconfigure(i, fill=T.TEXT)
+                if not with_sides:
+                    self._bar_hint(tag, word)
+
+            def leave(parts=parts, col=col):
+                for i in parts:
+                    c.itemconfigure(i, fill=col)
+                self.content.delete("bar_hint")
+            k.hover(tag, enter, leave)
             k.on_click(tag, go)
             right = x1 - T.px(6)
         k.prune()
+
+    @staticmethod
+    def watch_label(label: str) -> str:
+        """The watcher's word in the window's language. The controller keeps
+        writing the English ("watch off" / "watching N"); only the drawing
+        translates it."""
+        if label == "watch off":
+            return t("nav.watch_off")
+        if isinstance(label, str) and label.startswith("watching "):
+            return t("nav.watching", n=label[len("watching "):])
+        return label
+
+    def _bar_hint(self, tag: str, text: str) -> None:
+        """Say the name of an item the bar had no room to write, on the page
+        just under it: the bar's own canvas is too short for a tip."""
+        c, r = self.content, self.rail_c
+        c.delete("bar_hint")
+        box = r.bbox(tag)
+        if not box or not text:
+            return
+        mid = r.winfo_rootx() + (box[0] + box[2]) / 2 - c.winfo_rootx() + c.canvasx(0)
+        pad = T.px(8)
+        half = T.width(text, T.mono(9)) / 2 + pad
+        mid = min(mid, c.canvasx(c.winfo_width()) - half - T.px(6))
+        word = c.create_text(mid, c.canvasy(0) + T.px(18), text=text, font=T.mono(9), fill=T.TEXT, tags="bar_hint")
+        x1, y1, x2, y2 = c.bbox(word)
+        plate = c.create_rectangle(x1 - pad, y1 - T.px(4), x2 + pad, y2 + T.px(4), fill=T.SURF2, outline=T.LINE,
+                                   tags="bar_hint")
+        c.tag_lower(plate, word)
+        c.tag_raise("bar_hint")
 
     def _rail_nav(self, page):
         def go():
@@ -460,15 +890,35 @@ class Shell:
         return self.kit.top()
 
     # ============================================================ bottom / status
+    def relabel(self) -> None:
+        """The words the shell keeps - banners, the bar, the bottom line - in
+        the language set now. A status nobody can say again makes room for
+        "ready" instead of staying in the language before."""
+        for b in self.banners.values():
+            b["text"] = again(b["text"])
+            b["actions"] = [(again(label), cmd, primary) for label, cmd, primary in b["actions"]]
+        self.status_text = again(self.status_text) if isinstance(self.status_text, LiveText) else "ready"
+        self.busy_text = again(self.busy_text)
+        self._draw_banners()
+        self.draw_rail()
+        self._draw_log_head()
+        self.draw_bottom()
+
     def status(self, text: str) -> None:
+        """What has just happened, on the bottom line. A `LiveText` follows a
+        change of the language, a plain string is dropped by one."""
         self.status_text = text
         self.draw_bottom()
 
-    def busy(self, text: str = "") -> None:
-        self.busy_text = text
+    def busy(self, text: str = "", stop=None) -> None:
+        """What is being done, on the bottom line. `stop` ends the job after
+        the part it is on, and is offered beside the words."""
+        self.busy_text, self.busy_stop = text, stop if text else None
         self.draw_bottom()
 
     def draw_bottom(self) -> None:
+        if self._wait_for_release(self.bottom_kit, self.draw_bottom):
+            return
         c = self.bottom_c
         k = self.bottom_kit
         c.delete("all")
@@ -476,10 +926,14 @@ class Shell:
         h = T.px(34)
         c.create_line(T.px(24), 0, w - T.px(24), 0, fill=T.LINE)
         text = self.busy_text or self.status_text
+        if text == "ready":                  # stored English, drawn in the window's language
+            text = t("status.ready")
         col = T.AMBER if self.busy_text else T.DIM
-        k.text(T.px(44), h / 2, T.fit(text, T.mono(9), w - T.px(200)), col, 9)
-        label = "log"
-        tag, wid = k.link(w - T.px(44), h / 2, label, lambda: self.toggle_log(),
+        words = k.text(T.px(44), h / 2, T.fit(text, T.mono(9), w - T.px(360 if self.busy_stop else 200)), col, 9)
+        if self.busy_stop is not None:
+            k.link(c.bbox(words)[2] + T.px(24), h / 2, t("btn.stop_after"), self.busy_stop, glyph="close",
+                   colour=T.TEXT)
+        tag, wid = k.link(w - T.px(44), h / 2, t("shell.log"), lambda: self.toggle_log(),
                           glyph="up" if not self.log_open else "down", colour=T.DIM,
                           hot=T.TEXT, anchor="e")
         k.prune()          # redrawn on every status line: its old link's handlers go
@@ -517,14 +971,14 @@ class Shell:
         y = T.px(17)
         c.create_line(0, 0, w, 0, fill=T.LINE)
         c.create_rectangle(w / 2 - T.px(20), T.px(5), w / 2 + T.px(20), T.px(7), fill=T.LINE, outline="")
-        k.text(T.px(40), y, "what the tool is doing", T.DIM, 9)
+        k.text(T.px(40), y, t("title.log"), T.DIM, 9)
         x = w - T.px(40)
-        for label, glyph, cmd in (("close", "down", lambda: self.toggle_log(False)),
-                                  ("pop out", "link", self.pop_log),
-                                  ("open file", "folder", self.open_log_file),
-                                  ("copy", "copy", self.copy_log),
-                                  ("clear", "trash", self.clear_log)):
-            tag, wid = k.link(x, y, label, cmd, glyph=glyph, colour=T.DIM, anchor="e")
+        for key, glyph, cmd in (("btn.close", "down", lambda: self.toggle_log(False)),
+                                ("log.pop_out", "link", self.pop_log),
+                                ("log.open_file", "folder", self.open_log_file),
+                                ("log.copy", "copy", self.copy_log),
+                                ("log.clear", "trash", self.clear_log)):
+            tag, wid = k.link(x, y, t(key), cmd, glyph=glyph, colour=T.DIM, anchor="e")
             x -= wid + T.px(28)
         k.prune()
 
@@ -584,32 +1038,32 @@ class Shell:
             prefs.set_("log_share", v)
 
     def write(self, text: str, tag: str = "") -> None:
-        for t in (self.log_text, self.log_popped):
-            if t is None:
+        for box in (self.log_text, self.log_popped):
+            if box is None:
                 continue
             try:
-                t.config(state="normal")
-                t.insert("end", text + "\n", tag or ())
-                t.see("end")
-                t.config(state="disabled")
+                box.config(state="normal")
+                box.insert("end", text + "\n", tag or ())
+                box.see("end")
+                box.config(state="disabled")
             except tk.TclError:
                 self.log_popped = None
 
     def clear_log(self) -> None:
-        for t in (self.log_text, self.log_popped):
-            if t is None:
+        for box in (self.log_text, self.log_popped):
+            if box is None:
                 continue
             try:
-                t.config(state="normal")
-                t.delete("1.0", "end")
-                t.config(state="disabled")
+                box.config(state="normal")
+                box.delete("1.0", "end")
+                box.config(state="disabled")
             except tk.TclError:
                 self.log_popped = None
 
     def copy_log(self) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(self.log_text.get("1.0", "end-1c"))
-        self.status("the log is on the clipboard")
+        self.status(t("status.log_clipboard"))
 
     def open_log_file(self) -> None:
         import subprocess
@@ -617,9 +1071,9 @@ class Shell:
             p = log.path()
             if not p.is_file():
                 log.write("log opened from the window")
-            subprocess.Popen(["explorer", "/select,", str(p)])
+            subprocess.Popen([systools.system_tool("explorer"), "/select,", str(p)])
         except Exception:
-            self.info("log file", str(getattr(log, "path", lambda: "")()))
+            self.info(t("title.log"), str(getattr(log, "path", lambda: "")()))
 
     def pop_log(self) -> None:
         w = getattr(self, "_logwin", None)
@@ -631,60 +1085,83 @@ class Shell:
         except tk.TclError:
             pass
         w = tk.Toplevel(self.root)
-        w.title(f"{TITLE} - what the tool is doing")
+        w.title(f"{TITLE} - {t('title.log')}")
         w.configure(bg=T.LOG_BG)
         w.geometry(f"{T.px(900)}x{T.px(600)}")
         win.dark_titlebar(w)
-        t = tk.Text(w, bg=T.LOG_BG, fg=T.MUTED, font=T.mono(9), borderwidth=0, wrap="word",
+        tx = tk.Text(w, bg=T.LOG_BG, fg=T.MUTED, font=T.mono(9), borderwidth=0, wrap="word",
                     spacing1=2, highlightthickness=0, padx=T.px(16), pady=T.px(10))
-        t.pack(fill="both", expand=True)
+        tx.pack(fill="both", expand=True)
         for tag, colour in (("ok", T.OK), ("err", T.WARN), ("warn", T.AMBER), ("head", T.TEXT)):
-            t.tag_configure(tag, foreground=colour)
-        t.insert("1.0", self.log_text.get("1.0", "end-1c"))
+            tx.tag_configure(tag, foreground=colour)
+        tx.insert("1.0", self.log_text.get("1.0", "end-1c"))
         for tag in ("ok", "err", "warn", "head"):
             r = self.log_text.tag_ranges(tag)
             for a, b in zip(r[0::2], r[1::2]):
-                t.tag_add(tag, a, b)
-        t.see("end")
-        t.config(state="disabled")
+                tx.tag_add(tag, a, b)
+        tx.see("end")
+        tx.config(state="disabled")
 
         def closed():
             self.log_popped = None
             w.destroy()
         w.protocol("WM_DELETE_WINDOW", closed)
-        self._logwin, self.log_popped = w, t
+        self._logwin, self.log_popped = w, tx
 
     # ============================================================ banner
-    def banner(self, key: str, text: str, actions=(), colour=T.AMBER) -> None:
-        """A line across the top: an update, a crash. actions: (label, cmd, primary)."""
-        self.banners[key] = {"text": text, "actions": list(actions), "colour": colour}
+    def banner(self, key: str, text: str, actions=(), colour=T.AMBER, on_close=None) -> None:
+        """A line across the top: an update, a crash. actions: (label, cmd, primary).
+        `on_close` runs when the person closes it. The text and the labels
+        come as `LiveText`: a banner is still there when the language changes."""
+        self.banners[key] = {"text": text, "actions": list(actions), "colour": colour, "close": on_close}
         self._draw_banners()
 
     def unbanner(self, key: str) -> None:
         if self.banners.pop(key, None) is not None:
             self._draw_banners()
 
+    def _banner_width(self, e) -> None:
+        # its own width only: drawing sets the height, which arrives here too
+        if self.banners and abs(e.width - getattr(self, "_banner_w", 0)) > 1:
+            self._draw_banners()
+
+    def _close_banner(self, key: str) -> None:
+        after = self.banners.get(key, {}).get("close")
+        self.unbanner(key)
+        if after:
+            after()
+
     def _draw_banners(self) -> None:
         c, k = self.banner_c, self.banner_kit
         c.delete("all")
-        row = T.px(44)
-        c.configure(height=row * len(self.banners))
-        w = max(c.winfo_width(), self.root.winfo_width())
-        for i, (key, b) in enumerate(self.banners.items()):
-            y = i * row
+        w = c.winfo_width() if c.winfo_width() > 1 else self.root.winfo_width()
+        self._banner_w = w
+        f = T.mono(10)
+        y, rows = 0, []
+        for key, b in self.banners.items():
+            room = w - T.px(100) - sum(k.button_width(label, size=9) + T.px(10) for label, _c, _p in b["actions"])
+            lines = T.wrap(b["text"], f, max(T.px(80), room - T.px(56)), 2)
+            row = T.px(44) + T.px(18) * (len(lines) - 1)
+            rows.append((key, b, y, row, "\n".join(lines)))
+            y += row
+        c.configure(height=y)
+        for key, b, y, row, text in rows:
             bg = mix(T.BG, b["colour"], 0.10)
             c.create_rectangle(0, y, w, y + row, fill=bg, outline="")
             c.create_line(0, y + row - 1, w, y + row - 1, fill=b["colour"])
-            k.text(T.px(44), y + row / 2, b["text"], T.TEXT, 10)
             x = w - T.px(44)
-            tag, wid = k.link(x, y + row / 2, "", lambda key=key: self.unbanner(key),
+            tag, wid = k.link(x, y + row / 2, "", lambda key=key: self._close_banner(key),
                               glyph="close", colour=T.DIM, anchor="e")
             x -= wid + T.px(20)
             for label, cmd, primary in reversed(b["actions"]):
-                bw = T.width(label, T.mono(9, True)) + T.px(28)
-                k.button(x - bw, y + T.px(8), bw, label, cmd, kind="primary" if primary else "secondary",
-                         accent=b["colour"], h=row - T.px(16), size=9)
+                bw = k.button_width(label, size=9)
+                k.button(x - bw, y + (row - T.px(28)) / 2, bw, label, cmd, kind="primary" if primary else "secondary",
+                         accent=b["colour"], h=T.px(28), size=9)
                 x -= bw + T.px(10)
+            words = k.uid("words")
+            k.text(T.px(44), y + row / 2, text, T.TEXT, 10, tags=(words,))
+            if text.endswith("\u2026"):
+                k.tip(words, b["text"])
         k.prune()
 
     # ============================================================ toast
@@ -703,9 +1180,11 @@ class Shell:
         c.delete("toast")
         self._toast_n = getattr(self, "_toast_n", 0) + 1
         tag = f"toast{self._toast_n}"
-        w = T.px(400)
-        lines = 1 + (1 if text else 0)
-        h = T.px(28) * lines + T.px(34) + (T.px(44) if actions else 0)
+        # wide enough for its buttons: two long labels ran past the card
+        bws = [k.button_width(label, size=10) for label, _cmd, _p in actions]
+        w = max(T.px(400), T.px(44) + sum(bws) + T.px(10) * max(0, len(bws) - 1))
+        words = T.wrap(text, T.mono(9), w - T.px(44), 3) if text else []
+        h = T.px(62) + (T.px(28) + T.px(17) * (len(words) - 1) if words else 0) + (T.px(44) if actions else 0)
         vx2 = c.canvasx(c.winfo_width())
         vy2 = c.canvasy(c.winfo_height())
         x, y = vx2 - w - T.px(28), vy2 - h - T.px(20)
@@ -715,17 +1194,17 @@ class Shell:
         k.text(x + T.px(46), y + T.px(26), T.fit(title, T.mono(10, True), w - T.px(90)), T.TEXT, 10, True, tags=tags)
         k.link(x + w - T.px(16), y + T.px(24), "", lambda: self._toast_out(tag), glyph="close",
                colour=T.DIM, anchor="e", tags=tags)
-        if text:
-            k.text(x + T.px(22), y + T.px(54), T.fit(text, T.mono(9), w - T.px(40)), T.MUTED, 9, tags=tags)
+        for i, line in enumerate(words):
+            k.text(x + T.px(22), y + T.px(54) + i * T.px(17), line, T.MUTED, 9, tags=tags)
         bx = x + T.px(22)
-        for label, cmd, primary in actions:
-            bw = T.width(label, T.mono(10, True)) + T.px(32)
+        for (label, cmd, primary), bw in zip(actions, bws):
             k.button(bx, y + h - T.px(44), bw, label,
                      (lambda cmd=cmd: (self._toast_out(tag), cmd())),
                      kind="primary" if primary else "secondary", accent=accent, h=T.px(32),
                      tags=tags, size=10)
             bx += bw + T.px(10)
-        k.push(Layer(tag, lambda animate: self._toast_close(tag, animate)))
+        k.push(Layer(tag, lambda animate: self._toast_close(tag, animate), passive=True))
+        self._toast_at = (vx2, vy2)
         c.move(tag, w + T.px(60), 0)
         moved = [0]
 
@@ -739,6 +1218,16 @@ class Shell:
             self._toast_job = None
         if timeout:
             self._toast_job = self.root.after(timeout, lambda: self._toast_out(tag))
+
+    def _toast_follow(self) -> None:
+        """Keep it in the corner of the window while the page scrolls under it."""
+        c = self.content
+        if c.find_withtag("toast"):
+            now = c.canvasx(c.winfo_width()), c.canvasy(c.winfo_height())
+            was = getattr(self, "_toast_at", now)
+            if now != was:
+                c.move("toast", now[0] - was[0], now[1] - was[1])
+            self._toast_at = now
 
     def _toast_out(self, tag: str | None = None) -> None:
         """Send this toast (or any) away - its own layer only: popping "it and
@@ -765,26 +1254,52 @@ class Shell:
     def ask(self, title: str, text: str, ok: str = "ok", cancel: str | None = "cancel",
             danger: bool = False, accent: str = T.AMBER) -> bool:
         """A modal question inside the window's look. Blocks until answered."""
+        # the default words are translated here; a caller's own label comes translated
+        ok = t("btn.ok") if ok == "ok" else ok
+        cancel = t("btn.cancel") if cancel == "cancel" else cancel
         return bool(Dialog(self, title, text, ok, cancel, danger, accent).run())
 
-    def info(self, title: str, text: str) -> None:
-        Dialog(self, title, text, "ok", None, False, T.AMBER).run()
+    def info(self, title: str, text) -> None:
+        """`text` is a string, or [(name, words)] for two columns."""
+        Dialog(self, title, text, t("btn.ok"), None, False, T.AMBER).run()
 
     def error(self, title: str, text: str) -> None:
-        Dialog(self, title, text, "ok", None, False, T.WARN, glyph="warn").run()
+        Dialog(self, title, text, t("btn.ok"), None, False, T.WARN, glyph="warn").run()
 
     def ask_text(self, title: str, prompt: str, initial: str = "") -> str | None:
-        return Dialog(self, title, prompt, "save", "cancel", False, T.AMBER, entry=initial).run()
+        return Dialog(self, title, prompt, t("btn.save"), t("btn.cancel"), False, T.AMBER, entry=initial).run()
 
 
 class Dialog:
-    """A dark card over a dimmed window. Enter = ok, Esc or a click outside = cancel."""
+    """A dark card over a dimmed window. Esc or a click outside = cancel. Enter
+    presses the marked button: ok, but cancel when the answer cannot be taken
+    back. Tab and the arrows move the mark."""
 
     def __init__(self, shell, title, text, ok, cancel, danger, accent, glyph=None, entry=None):
         self.shell, self.root = shell, shell.root
         self.title, self.text, self.ok, self.cancel = title, text, ok, cancel
         self.danger, self.accent, self.glyph, self.entry = danger, accent, glyph, entry
         self.result = None
+
+    def _head(self, width: int) -> list[str]:
+        """The title in the lines a card this wide has room for: a question
+        about a game with a long name lost its end at the card's edge."""
+        return T.wrap(self.title, T.mono(12, True), width - T.px(64) - (T.px(28) if self.glyph else 0), 5)
+
+    def _body(self, c, width: int, y: int) -> int:
+        """Write the text from y down; how high it came out."""
+        f = T.mono(10)
+        x, room = T.px(32), width - T.px(64)
+        if not isinstance(self.text, (list, tuple)):
+            box = c.bbox(c.create_text(x, y, text=self.text, font=f, fill=T.MUTED, width=room, anchor="nw"))
+            return box[3] - box[1] if box else 0
+        col = max(T.width(name, f) for name, _words in self.text) + T.px(28)
+        top = y
+        for name, words in self.text:
+            ids = (c.create_text(x, y, text=name, font=f, fill=T.TEXT, anchor="nw"),
+                   c.create_text(x + col, y, text=words, font=f, fill=T.MUTED, width=room - col, anchor="nw"))
+            y = max(c.bbox(i)[3] for i in ids) + T.px(8)
+        return y - top - T.px(8)
 
     def run(self):
         root = self.root
@@ -822,15 +1337,18 @@ class Dialog:
         except tk.TclError:
             pass
         w = min(T.px(560), int(rw * 0.9))
-        f = T.mono(10)
         # measure the text to size the card
         probe = tk.Canvas(root)
+        line = tkfont.Font(root=root, font=T.mono(12, True)).metrics("linespace")
+
+        def lower(width):
+            """How far a title of more than one line moves the rest down."""
+            return line * (len(self._head(width)) - 1)
 
         def tall(width):
-            tid = probe.create_text(0, 0, text=self.text, font=f, width=width - T.px(64), anchor="nw")
-            x1, y1, x2, y2 = probe.bbox(tid) or (0, 0, 0, 0)
-            probe.delete(tid)
-            return T.px(86) + (y2 - y1) + T.px(90) + (T.px(52) if self.entry is not None else 0)
+            text = self._body(probe, width, 0)
+            probe.delete("all")
+            return T.px(86) + lower(width) + text + T.px(90) + (T.px(52) if self.entry is not None else 0)
         h = tall(w)
         # #302: the card was cut to 85% of the WINDOW and a long text lost its
         # end in a small one. The card is its own window: it grows wider first,
@@ -859,14 +1377,14 @@ class Dialog:
         c.pack(fill="both", expand=True)
         k = Kit(c)
         c.create_rectangle(0, 0, w - 1, h - 1, outline=T.LINE)
-        k.ruler(T.px(32), w - T.px(32), T.px(56), colour=self.accent, major_colour=self.accent)
+        down = lower(w)
+        k.ruler(T.px(32), w - T.px(32), T.px(56) + down, colour=self.accent, major_colour=self.accent)
         x = T.px(32)
         if self.glyph:
             k.glyph(x, T.px(38), self.glyph, self.accent, 13, anchor="w")
             x += T.px(28)
-        k.text(x, T.px(38), self.title, T.TEXT, 12, True)
-        c.create_text(T.px(32), T.px(78), text=self.text, font=f, fill=T.MUTED, anchor="nw",
-                      width=w - T.px(64))
+        k.text(x, T.px(38) + down / 2, "\n".join(self._head(w)), T.TEXT, 12, True)
+        self._body(c, w, T.px(78) + down)
         field = None
         if self.entry is not None:
             field = k.field(T.px(32), h - T.px(122), w - T.px(64), "", glyph=None, value=self.entry,
@@ -874,15 +1392,17 @@ class Dialog:
             card.after(50, lambda: (field.entry.focus_set(), field.entry.select_range(0, "end")))
         bx = w - T.px(32)
         by = h - T.px(62)
-        ok_w = T.width(self.ok, T.mono(11, True)) + T.px(44)
+        ok_w = k.button_width(self.ok)
         bx -= ok_w
-        k.button(bx, by, ok_w, self.ok, lambda: self._finish(
+        buttons = [k.button(bx, by, ok_w, self.ok, lambda: self._finish(
             (field.get().strip() or None) if field is not None else True),
-                 kind="danger" if self.danger else "primary", accent=self.accent, h=T.px(40))
+                            kind="danger" if self.danger else "primary", accent=self.accent, h=T.px(40))]
         if self.cancel:
-            cw = T.width(self.cancel, T.mono(11)) + T.px(44)
-            k.button(bx - cw - T.px(12), by, cw, self.cancel, lambda: self._finish(
-                None if field is not None else False), h=T.px(40))
+            cw = k.button_width(self.cancel)
+            buttons.append(k.button(bx - cw - T.px(12), by, cw, self.cancel, lambda: self._finish(
+                None if field is not None else False), h=T.px(40)))
+        self.kit, self.buttons = k, buttons
+        self.at = len(buttons) - 1 if self.danger else 0
         self.scrim, self.card, self.field = scrim, card, field
         # mastered on the card, not on whatever tkinter thinks the default
         # root is: with a second Tk interpreter in the process the variable
@@ -894,7 +1414,11 @@ class Dialog:
         card.bind("<Escape>", shut)
         scrim.bind("<Escape>", shut)
         if field is None:
-            card.bind("<Return>", lambda _e: self._finish(True))
+            k.ring(buttons[self.at].tag)
+            for key, step in (("<Tab>", 1), ("<Shift-Tab>", 1), ("<Left>", 1), ("<Right>", 1)):
+                card.bind(key, lambda _e, step=step: self._mark(step))
+            for key in ("<Return>", "<KP_Enter>", "<space>"):
+                card.bind(key, lambda _e: self._finish(self.at == 0))
         # Nothing is bound on the main window. Following it and coming back to
         # the front are the shell's own handlers (Shell.__init__), which ask
         # the dialog that is open. A dialog that bound its own had to unbind
@@ -932,6 +1456,11 @@ class Dialog:
                 under._front(grab=True)
         return self.result
 
+    def _mark(self, step: int):
+        self.at = (self.at + step) % len(self.buttons)
+        self.kit.ring(self.buttons[self.at].tag)
+        return "break"
+
     def _front(self, grab: bool = False):
         """Back in front of the window, with the keyboard."""
         if self.done.get():
@@ -942,11 +1471,14 @@ class Dialog:
             if grab:
                 self.scrim.grab_set()
             # the keyboard goes to the field when there is one, and a caret
-            # already inside the card is left where the person put it
+            # already inside the card is left where the person put it. A caret
+            # in the window behind (the library's search box) is not: Escape
+            # and Return went to that field and the question never closed
             here = self.card.focus_get()
+            inside = here is not None and str(here).startswith(str(self.card))
             if self.field is not None and here is not self.field.entry:
                 self.field.entry.focus_force()
-            elif here is None:
+            elif not inside:
                 self.card.focus_force()
         except tk.TclError:
             pass

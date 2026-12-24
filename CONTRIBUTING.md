@@ -1,29 +1,43 @@
 # Contributing
 
-Thanks for taking the time to contribute! This is a personal, hobby-maintained project, so please be patient with response times.
+A personal project kept up in free time, so answers can take a few days.
 
-## Ground rules
+## Before you write code
 
-- Open an issue first for anything non-trivial — a feature, a refactor, or a bug you plan to fix — so we can agree on the approach before you write a lot of code.
-- Keep changes small and focused. One logical change per pull request makes review much easier.
-- Match the existing style of the code around you (formatting, naming, structure).
+- Search the issues first. For a feature or a larger change, open one and agree on the approach.
+- One change per pull request, in the style of the code around it.
+- Anything that writes into a game folder, the registry or the driver keeps to the rules in
+  [docs/AUDIT.md](docs/AUDIT.md): the original is kept and checked first, the change is recorded, and undo leaves
+  alone what somebody changed since.
 
-## Bugs and features
+## Run it and test it
 
-1. Search the issues to make sure it hasn't already been reported.
-2. Open an issue describing the problem or idea clearly, including how to reproduce bugs.
-3. If you want to implement it, say so in the issue and link your pull request to it.
+Python 3.12 or newer with Tk, on Windows. There is nothing to install to run it from source:
 
-## Pull requests
+```powershell
+python app\dlss5_aio.py
+python scripts\check.py
+```
 
-1. Fork the repo (or push a branch if you have write access).
-2. Make your change.
-3. If the project has tests or CI, make sure they pass.
-4. Open a pull request with a clear title and a description of what and why.
-5. Keep the PR scoped; reviewers will ask for changes if something is unclear.
+`check.py` is what CI runs: lint (if `ruff` is installed), documents and links, and every test. The tests use an empty
+profile and never go online. `python scripts\check.py scan` runs only the files with that word in their name. A bug fix
+comes with a test that fails without it.
 
-## Security issues
+To build the portable ZIP, install the locked tools and run the build script. With Visual Studio's C++ tools present it
+also compiles PyInstaller's start program from source, as the releases do:
 
-Do **not** report security problems in a public issue. See `SECURITY.md` for how to report privately.
+```powershell
+python -m pip install --require-hashes -r requirements-build.txt
+.\scripts\Build-Release.ps1
+```
 
-By contributing, you agree that your contributions are licensed under the same license as this project.
+## Translations
+
+The words of the window are in `app/lang`, one file per language, with `en.json` as the original. A missing entry shows
+the English text, so a partial translation works. `python app\_tools\i18n_check.py` lists what is missing or left over.
+
+## Security problems
+
+Not in a public issue: see [SECURITY.md](SECURITY.md).
+
+Contributions are licensed under the same license as the project.

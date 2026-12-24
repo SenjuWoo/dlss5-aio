@@ -7,11 +7,11 @@
 # same signature set. PyInstaller documents replacing the bootloader binaries
 # in its own package as the supported way to use a self-built one.
 #
-# Best effort by design: a machine without MSVC keeps the stock bootloader and
-# this script says so. The caller (Build-Release.ps1) logs which one was used,
-# so a release built with the stock stub is visible, never silent.
+# A machine without MSVC keeps the stock bootloader and this script says so.
+# With -Require it stops the build instead: CI passes that, so no release goes
+# out with the stub Defender reports.
 [CmdletBinding()]
-param([string]$Python, [string]$CacheDir)
+param([string]$Python, [string]$CacheDir, [switch]$Require)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 # Build in the user's local app data, not under the repo: this repo can live
@@ -22,30 +22,42 @@ if (-not $CacheDir) {
     $CacheDir = Join-Path $root 'dlss5-aio-bootloader'
 }
 
-# The sdist this was verified against. A different version is a different
-# source tree: refuse rather than compile something nobody checked.
-$SDIST_SHA256 = '4e7ed495fccb9974d47cf72ef8cffc92afa05d60bc265c5585a68f3d229ca8d1'
+# The source this was checked against. Another version is another source tree:
+# refuse rather than compile something nobody looked at. PyPI's own address,
+# fetched as a plain file: `pip download` runs a package's build code to read
+# its metadata, which would run it before the hash below was ever compared.
+$SDIST_VERSION = '6.22.3'
+$SDIST_URL = 'https://files.pythonhosted.org/packages/63/41/f90302845945abd4ed647933ff5ee7c6ac93983187be67f897b6cb613331/pyinstaller-6.22.3.tar.gz'
+$SDIST_SHA256 = '05eb2f5615503e72939a7224d68b4aff572c6b0438ee4a17d0a4b481f399362d'
 
 function Say([string]$text) { Write-Host $text }
+function Use-Stock([string]$why) {
+    if ($Require) { throw "The bootloader was not rebuilt: $why" }
+    Write-Warning "$why Keeping the stock PyInstaller bootloader; Defender may flag the build."
+}
 
 if (-not $Python) {
     $candidates = @(Get-Command python.exe -All -ErrorAction SilentlyContinue | ForEach-Object Source)
     $Python = $candidates | Where-Object { $_ -notlike '*\WindowsApps\*' -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 }
-if (-not $Python) { Write-Warning 'No Python found; keeping the stock PyInstaller bootloader.'; return }
+if (-not $Python) { Use-Stock 'No Python found.'; return }
 $Python = (Resolve-Path -LiteralPath $Python).Path
 
 $requirements = Get-Content -LiteralPath (Join-Path $repo 'requirements-build.txt') -Raw
 if ($requirements -notmatch 'PyInstaller==([0-9.]+)') {
-    Write-Warning 'requirements-build.txt names no PyInstaller version; keeping the stock bootloader.'
+    Use-Stock 'requirements-build.txt names no PyInstaller version.'
     return
 }
 $version = $Matches[1]
+if ($version -ne $SDIST_VERSION) {
+    Use-Stock "requirements-build.txt asks for PyInstaller $version, this script knows the source of $SDIST_VERSION."
+    return
+}
 
 # Where the installed PyInstaller keeps the binaries it will actually use.
 $pkg = (& $Python -c 'import PyInstaller, os; print(os.path.dirname(PyInstaller.__file__))' | Out-String).Trim()
 if (-not $pkg -or -not (Test-Path -LiteralPath $pkg)) {
-    Write-Warning 'PyInstaller is not installed for this interpreter; keeping the stock bootloader.'
+    Use-Stock 'PyInstaller is not installed for this interpreter.'
     return
 }
 $target = Join-Path $pkg 'bootloader\Windows-64bit-intel'
@@ -73,24 +85,31 @@ if (-not $vcvars) {
     }
 }
 if (-not $vcvars) {
-    Write-Warning 'No MSVC found (vcvars64.bat); keeping the stock PyInstaller bootloader. Defender may flag the build.'
+    Use-Stock 'No MSVC found (vcvars64.bat).'
     return
 }
 
 [IO.Directory]::CreateDirectory($CacheDir) | Out-Null
 $tarball = Join-Path $CacheDir ("pyinstaller-$version.tar.gz")
 if (-not (Test-Path -LiteralPath $tarball)) {
-    Say "  fetching PyInstaller $version sdist"
-    & $Python -m pip download "pyinstaller==$version" --no-binary :all: --no-deps -d $CacheDir --quiet
-    if ($LASTEXITCODE -ne 0) { Write-Warning 'Could not download the PyInstaller sdist; keeping the stock bootloader.'; return }
-    $downloaded = Get-ChildItem -LiteralPath $CacheDir -Filter 'pyinstaller-*.tar.gz' | Select-Object -First 1
-    if ($downloaded -and $downloaded.FullName -ne $tarball) { Move-Item -LiteralPath $downloaded.FullName -Destination $tarball -Force }
+    Say "  fetching the source of PyInstaller $version"
+    $part = "$tarball.part"
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = 'SilentlyContinue'
+        Invoke-WebRequest -Uri $SDIST_URL -OutFile $part -UseBasicParsing -TimeoutSec 120
+        Move-Item -LiteralPath $part -Destination $tarball -Force
+    } catch {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        Use-Stock "Could not download PyInstaller's source ($($_.Exception.Message))."
+        return
+    }
 }
-if (-not (Test-Path -LiteralPath $tarball)) { Write-Warning 'The PyInstaller sdist is missing; keeping the stock bootloader.'; return }
 
 $hash = (Get-FileHash -LiteralPath $tarball -Algorithm SHA256).Hash.ToLower()
 if ($hash -ne $SDIST_SHA256) {
-    Write-Warning "The PyInstaller sdist hash is $hash, not the verified $SDIST_SHA256; keeping the stock bootloader."
+    Remove-Item -LiteralPath $tarball -Force
+    Use-Stock "The PyInstaller source has the hash $hash, not $SDIST_SHA256."
     return
 }
 
@@ -110,7 +129,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $bootloader 'waf'))) {
         [IO.Directory]::CreateDirectory($install_dir) | Out-Null
     }
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $bootloader 'waf'))) {
-        Write-Warning 'Could not extract the PyInstaller sdist; keeping the stock bootloader.'
+        Use-Stock 'Could not extract the PyInstaller source.'
         return
     }
 }
@@ -135,16 +154,16 @@ try {
         -RedirectStandardOutput $log -RedirectStandardError (Join-Path $CacheDir 'waf.err.log')
     if (-not $process.WaitForExit(600000)) {
         try { $process.Kill() } catch { }
-        Write-Warning 'The bootloader build did not finish in 10 minutes; keeping the stock bootloader.'
+        Use-Stock 'The bootloader build did not finish in 10 minutes.'
         return
     }
 } catch {
-    Write-Warning "Could not start the bootloader build ($_); keeping the stock bootloader."
+    $failure = $_.Exception.Message
 } finally { Pop-Location }
-if (-not $process) { return }
+if (-not $process) { Use-Stock "Could not start the bootloader build ($failure)."; return }
 $missing = @(@('run.exe', 'runw.exe') | Where-Object { -not (Test-Path -LiteralPath (Join-Path $built $_)) })
 if ($missing.Count) {
-    Write-Warning "The bootloader build produced no $($missing -join ', ') (see $log); keeping the stock bootloader."
+    Use-Stock "The bootloader build produced no $($missing -join ', ') (see $log)."
     return
 }
 

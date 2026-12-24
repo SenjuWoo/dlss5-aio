@@ -13,9 +13,10 @@ import ctypes
 import threading
 from ctypes import wintypes as w
 
+from ..i18n import t
+
 WM_USER = 0x0400
 WM_TRAY = WM_USER + 20
-WM_COMMAND = 0x0111
 WM_DESTROY = 0x0002
 WM_CLOSE = 0x0010
 WM_LBUTTONUP = 0x0202
@@ -47,8 +48,17 @@ class WNDCLASSW(ctypes.Structure):
                 ("lpszClassName", w.LPCWSTR)]
 
 
+def tip_text(tip: str) -> str:
+    """The tooltip in the window's language: the controller's own English
+    sentence is swapped for its key, anything else is shown as it came."""
+    return t("tray.tip") if tip == Tray.TIP else tip
+
+
 class Tray:
-    MENU = ((1, "open DLSS 5 AIO"), (0, ""), (2, "stop watching and quit"))
+    # the words are i18n keys, read when the menu opens
+    MENU = ((1, "tray.open"), (0, ""), (2, "tray.quit"))
+    # what the controller passes as the tooltip, stored English
+    TIP = "DLSS 5 AIO - watching your games"
 
     def __init__(self, tip: str, icon_path: str, on_event):
         self.tip, self.icon_path, self.on_event = tip, icon_path, on_event
@@ -111,10 +121,21 @@ class Tray:
         user32.TranslateMessage.argtypes = [ctypes.POINTER(w.MSG)]
         user32.DispatchMessageW.argtypes = [ctypes.POINTER(w.MSG)]
         user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+        user32.RegisterWindowMessageW.restype = w.UINT
+        user32.RegisterWindowMessageW.argtypes = [w.LPCWSTR]
         shell32.Shell_NotifyIconW.argtypes = [w.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
         kernel32.GetModuleHandleW.restype = w.HMODULE
 
+        # sent to every window when Explorer starts again: the icons are gone
+        # then, and a window hidden in the tray had no way back
+        taskbar = user32.RegisterWindowMessageW("TaskbarCreated")
+        nid = None
+
         def proc(hwnd, msg, wparam, lparam):
+            if taskbar and msg == taskbar and nid is not None:
+                if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+                    self.on_event("open")
+                return 0
             if msg == WM_TRAY:
                 ev = lparam & 0xFFFF
                 if ev in (WM_LBUTTONUP, NIN_BALLOONUSERCLICK):
@@ -147,7 +168,7 @@ class Tray:
         nid = self._nid(NIF_MESSAGE | NIF_ICON | NIF_TIP)
         nid.uCallbackMessage = WM_TRAY
         nid.hIcon = icon
-        nid.szTip = self.tip[:127]
+        nid.szTip = tip_text(self.tip)[:127]
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
         self._ready.set()
         msg = w.MSG()
@@ -162,7 +183,7 @@ class Tray:
             if cid == 0:
                 user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             else:
-                user32.AppendMenuW(menu, MF_STRING, cid, label)
+                user32.AppendMenuW(menu, MF_STRING, cid, t(label))
         pt = w.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         user32.SetForegroundWindow(hwnd)

@@ -1,0 +1,16 @@
+# Lint only: the app has no package to install. `python scripts/check.py` runs it with the tests.
+[tool.ruff]
+target-version = "py312"
+line-length = 160
+extend-exclude = ["dist", ".build", "outputs"]
+
+[tool.ruff.lint]
+# What is wrong rather than what is a matter of taste: undefined and unused names,
+# syntax, loop variables caught by a closure, zip() over lists of different length.
+select = ["F", "E9", "B006", "B023", "B904", "PLE"]
+
+[tool.ruff.lint.per-file-ignores]
+# One long script that builds its names as it goes.
+"app/tests/test_all.py" = ["F", "B023", "B006"]
+# Parts of one module, joined by star imports.
+"app/core/diagnose/*.py" = ["F403", "F405"]

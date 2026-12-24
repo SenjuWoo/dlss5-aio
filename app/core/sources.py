@@ -2,11 +2,18 @@
 
 This tool never contacts a private server. It stays within these hosts:
     reshade.me
-    raw.githubusercontent.com   (crosire/reshade-shaders, NVIDIA/DLSS)
+    raw.githubusercontent.com   (crosire/reshade-shaders, NVIDIA/DLSS, and
+                                 DLSS5-Autopilot's published results, which
+                                 the "shared_results" setting turns off)
     api.github.com / github.com (DLSS5-Feeder, rhi-repo, DXVK,
                                  DLSS5-Reshade-AIO, dxvk-remix-plus-dlssnr,
-                                 REFramework-nightly)
+                                 REFramework-nightly, GITC-Uplift,
+                                 CheekyFoveatedDLSS, DLSSNR-AMD)
+    *.githubusercontent.com     (where github.com keeps the release files)
     codeload.github.com         (LumeniteFX, vort_Shaders)
+    kizzuwatnaa.github.io       (the page of the published results)
+
+known_host() is that list. An answer that comes from anywhere else is refused.
 """
 from __future__ import annotations
 
@@ -16,12 +23,22 @@ import os
 import re
 import time
 import urllib.error
-import http.client
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
-UA = {"User-Agent": "dlss5-aio/2.2.5 (+local install helper)"}
+from . import update
+
+UA = {"User-Agent": f"dlss5-aio/{update.VERSION} (+local install helper)"}
+
+HOSTS = {"reshade.me", "github.com", "api.github.com", "codeload.github.com", "kizzuwatnaa.github.io"}
+
+
+def known_host(host: str | None) -> bool:
+    """May a download come from here? GitHub has moved its release files from
+    one *.githubusercontent.com name to another before, without a word, so
+    all of them count: naming today's would stop every install on that day."""
+    return host in HOSTS or (host or "").endswith(".githubusercontent.com")
+
 
 RESHADE_HOME = "https://reshade.me"
 RESHADE_SETUP_RE = re.compile(r"/downloads/ReShade_Setup_([\d.]+)_Addon\.exe")
@@ -34,11 +51,61 @@ FEEDER_API = "https://api.github.com/repos/jlrouzies-fr/DLSS5-Feeder/releases/la
 # The feeder's author ships test builds as pre-releases; /latest never lists
 # them. Newer add-on builds (renodx-dlss5 4.6+) are only supported by those.
 FEEDER_LIST_API = "https://api.github.com/repos/jlrouzies-fr/DLSS5-Feeder/releases?per_page=15"
-LUMENITE_ZIP = "https://codeload.github.com/umar-afzaal/LumeniteFX/zip/refs/heads/mainline"
+# LumeniteFX at one commit, not the moving mainline branch: upstream renames
+# its shader files (lumenite_QuantMotion.fx became lumenite_PocketMV.fx on
+# 2026-10-18), and an install from the branch head then wrote a pack
+# without the effect the feed reads. Each file the install takes is checked
+# against the SHA-256 below before anything is written; a new commit is a
+# deliberate bump of the commit and the table together.
+LUMENITE_COMMIT = "a6d42fc9851b55fcb134ab8bb1199122fafbda13"
+LUMENITE_ZIP = "https://codeload.github.com/umar-afzaal/LumeniteFX/zip/" + LUMENITE_COMMIT
+LUMENITE_ZIP_NAME = "LumeniteFX-" + LUMENITE_COMMIT[:8] + ".zip"
+# Path inside the archive (its top folder dropped), lower case -> SHA-256.
+LUMENITE_SHA256 = {
+    "shaders/lumenite_kernel.fx":
+        "95fdd83c188d46daf106a365a3d4a7ed495c5ed8fb0fc4a61566be4e2c4ed657",
+    "shaders/include/lumenite_colormanagement.fxh":
+        "116d3c41cd48f7787a2ed87eefc65fb2d9083fc1ab609766a3fbcca3e62649a6",
+    "shaders/include/lumenite_compute.fxh":
+        "736e3f39fc0c48a405c4d10b0d158502009db940e2673ff778e6b919d3c1a55f",
+    "shaders/include/lumenite_helpers.fxh":
+        "8826d613944be27e14095982b20098fff6d45e91c7d4028473c2f5b784c80028",
+    "shaders/include/lumenite_projections.fxh":
+        "709ec414649b74e573ca0f12a5ef25998d332238f7cab14a3d91053c8d388cab",
+    "textures/lumenite_bluenoise256.png":
+        "2ad9e5b0bd28ddff569dbd756a551fe8e681b67eb72a83bb027434e1be24122b",
+}
 RHI_REPO = "RankFTW/rhi-repo"
 RHI_API = "https://api.github.com/repos/RankFTW/rhi-repo/releases?per_page=100"
 BRIDGE_API = "https://api.github.com/repos/NIGos/dlss5-bridge/releases/latest"
 UPSTREAM_API = "https://api.github.com/repos/matiasLombo/neural-upstream/releases/latest"
+# ghostinthecamera/GITC-Uplift (#946, vetted 2026-11-02): one zip a release,
+# GITC-Uplift-<version>.zip, with SHA256SUMS.txt beside it. The release list,
+# not /latest: a release without the zip is skipped, not taken on trust.
+UPLIFT_API = ("https://api.github.com/repos/ghostinthecamera/GITC-Uplift/"
+              "releases?per_page=10")
+UPLIFT_ZIP_RE = re.compile(r"^GITC-Uplift-v?(\d[\w.\-]*)\.zip$", re.I)
+UPLIFT_SUMS = "SHA256SUMS.txt"
+# What the zip carries and the tool places: the Addons folder beside the
+# executable, the shaders in ReShade's shader folder.
+UPLIFT_ADDONS = ("gitc-uplift.addon64", "gitc-uplift.addon32",
+                 "gitc-uplift-helper64.exe")
+UPLIFT_SHADERS = ("Uplift.fx", "UpliftMask.fx")
+# ClarkCheekyKent/CheekyFoveatedDLSS (GPL-3.0, read through 2026-12-13). Pinned by tag and by the Standalone zip's
+# SHA-256 (GitHub's own digest, recomputed at the vetting). The zip's suffix
+# changed three times (-release, bare, -TEST-SIGNED), so it is found by its
+# name prefix; a new tag is a new vetting, Defender scan included.
+FOVEATED_TAG = "v0.7.0"
+FOVEATED_API = ("https://api.github.com/repos/ClarkCheekyKent/CheekyFoveatedDLSS/"
+                "releases/tags/v0.7.0")
+FOVEATED_PREFIX = "CheekyFoveatedDLSS-"
+FOVEATED_KIND = "-Standalone"
+FOVEATED_ZIP = "CheekyFoveatedDLSS-0.7.0-Standalone-TEST-SIGNED.zip"
+FOVEATED_SHA256 = "6a3594aef8727a0ba0fd731c4b8f084f619bbfca44938b6aa05e2cee0b242911"
+# GitHub resolves this one by itself: the way in when the API is out of
+# reach. The bytes are checked against the pin either way.
+FOVEATED_DOWNLOAD = ("https://github.com/ClarkCheekyKent/CheekyFoveatedDLSS/"
+                     "releases/download/v0.7.0/" + FOVEATED_ZIP)
 # The file name is load-bearing: the NGX snippet only creates the feature
 # for a caller whose module path contains "nvngx.dll".
 UPSTREAM_ASSET = "nvngx.dll.addon64"
@@ -68,9 +135,11 @@ STANDALONE_LATEST = ("https://github.com/kibblerz/DLSS5-Reshade-AIO/releases/"
 # the standalone add-on schedules for real motion vectors; without it the
 # add-on runs on zero-motion guides. The whole-repo zip, as with LumeniteFX:
 # the .fx needs a dozen .fxh includes and a texture beside it, and codeload
-# is not rate limited.
-VORT_ZIP = "https://codeload.github.com/vortigern11/vort_Shaders/zip/refs/heads/main"
-VORT_ZIP_NAME = "vort_Shaders-main.zip"
+# is not rate limited. At one commit, not the moving branch: these files are
+# compiled inside the game, so new ones are a deliberate bump.
+VORT_COMMIT = "b410b9f0c0fbb83c8cb42164aaf1655fab386f4a"
+VORT_ZIP = "https://codeload.github.com/vortigern11/vort_Shaders/zip/" + VORT_COMMIT
+VORT_ZIP_NAME = "vort_Shaders-" + VORT_COMMIT[:8] + ".zip"
 
 # lunks/dxvk-remix-plus-dlssnr: an RTX Remix runtime with the DLSS-NR stage
 # built in, as a drop-in for any Remix game's .trex folder. NVIDIA's own
@@ -91,6 +160,22 @@ REMIX_RUNTIME_LATEST = ("https://github.com/lunks/dxvk-remix-plus-dlssnr/"
 # would stop matching at the next release, so only the versioned one is used.
 SEVEN_ZR = (("https://github.com/ip7z/7zip/releases/download/26.03/7zr.exe",),
             "ad4c82fadcbdf93c03b4fc440f300509c7d60c5c2f4d183e35d9d70d6957037d")
+
+# The SHA-256 of the release files this tool takes at one fixed version. A
+# release can be edited after the fact, so for these the hash is kept here
+# as well: another file under the same name is refused, whatever the release
+# says about it by then. The unpacker, LumeniteFX and CheekyFoveatedDLSS
+# have their own pins above.
+PINNED_SHA256 = {
+    "https://github.com/RankFTW/rhi-repo/releases/download/renodx-dlss5-4.55/renodx-dlss5_4.55.zip":
+        "15481c492db76682e9a88917e7f78897351ecf088bfae9bca74a0c5b74ddd033",
+    "https://github.com/RankFTW/rhi-repo/releases/download/renodx-dlss5-4.60/renodx-dlss5_4.60.zip":
+        "ad30994ba898f3eed5a4c7953927db9759c680a71bc9d9855cac93e9ccc1e3c6",
+    "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.2.1/Universal-RTX-40-MFG-Unlock-v1.2.1.zip":
+        "be13ef0cbe8bc8fc53bca9cc358c77bef183cc2d863a7c0c08764af682601f2d",
+    "https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/download/v9.7.4/Ultimate-ASI-Loader_x64.zip":
+        "8272d83b2692662098746f2d0ad0e2d85f3c8358ab1d63f75fbe835c2c8135fd",
+}
 
 # None = take the newest build from the mirror. On the feeder route the pick
 # is narrowed by renodx_for_feeder(), which pins only feeder builds below
@@ -152,6 +237,44 @@ class Unavailable(RuntimeError):
     """
 
 
+# {download address: SHA-256}, as GitHub lists it with the release. Filled
+# wherever a listing is read, so net.download() can check a file that comes
+# to it as nothing but an address.
+_PUBLISHED: dict[str, str] = {}
+_DIGEST = re.compile(r"sha256:([0-9a-f]{64})")
+_ASSET_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/releases/"
+                        r"(?:latest/download|download/([^/]+))/[^/?#]+")
+
+
+def note_digests(listing):
+    """Remember the hashes a releases answer lists, and hand the answer back."""
+    for rel in listing if isinstance(listing, list) else [listing]:
+        for a in (rel.get("assets") or []) if isinstance(rel, dict) else []:
+            digest = _DIGEST.fullmatch(str(a.get("digest") or "").lower()) if isinstance(a, dict) else None
+            if digest and a.get("browser_download_url"):
+                _PUBLISHED[a["browser_download_url"]] = digest[1]
+    return listing
+
+
+def release_tag(url: str) -> str | None:
+    """The release a download address belongs to: its tag, "" for whatever
+    release is the newest, None when it is not a GitHub release file."""
+    m = _ASSET_URL.fullmatch(url)
+    return (m[2] or "") if m else None
+
+
+def published(url: str, live: bool = False) -> str:
+    """The SHA-256 this download should have, or "" when nobody gives one.
+
+    `live` reads the release's own page first. The API's answer is kept for
+    hours, and a file replaced since then would be called damaged."""
+    if url in PINNED_SHA256:
+        return PINNED_SHA256[url]
+    if live and release_tag(url):
+        release_assets_html(*_ASSET_URL.fullmatch(url).groups())
+    return _PUBLISHED.get(url, "")
+
+
 def latest_tag(repo: str) -> str | None:
     """The newest release's tag, without spending an API request.
 
@@ -162,6 +285,7 @@ def latest_tag(repo: str) -> str | None:
     """
     url = f"https://github.com/{repo}/releases/latest"
     try:
+        import urllib.request
         from . import net           # net imports this module
         req = urllib.request.Request(url, headers=UA, method="HEAD")
         with urllib.request.urlopen(req, timeout=30,
@@ -176,6 +300,7 @@ def latest_tag(repo: str) -> str | None:
 def _url_exists(url: str) -> bool:
     """Does this download answer? One HEAD, no body, never raises."""
     try:
+        import urllib.request
         from . import net
         req = urllib.request.Request(url, headers=UA, method="HEAD")
         with urllib.request.urlopen(req, timeout=30,
@@ -203,13 +328,13 @@ RELEASE_PAGES_MAX = 4
 def _page(url: str, timeout: int = 30) -> str:
     """One HTML page, or "" - a fallback never raises on its way to failing."""
     try:
+        import urllib.request
         from . import net
         net._https_url(url)
         req = urllib.request.Request(url, headers=UA)
         with urllib.request.urlopen(req, timeout=timeout,
                                     context=net.ssl_context()) as r:
-            if callable(getattr(r, "geturl", None)):
-                net._https_url(r.geturl())
+            net.check_final_host(url, r)
             return net.read_bounded(r).decode("utf8", "replace")
     except Exception:
         return ""
@@ -267,14 +392,19 @@ def release_assets_html(repo: str, tag: str) -> dict[str, str]:
     """{filename: download url} for one release, with no API call.
 
     github.com renders a release's asset list as its own fragment, which is
-    what the release page itself fetches when the list is expanded.
+    what the release page itself fetches when the list is expanded. Under
+    each link it shows the file's SHA-256, which published() then knows.
     """
     html = _page(EXPANDED_ASSETS.format(repo=repo, tag=tag))
     out: dict[str, str] = {}
-    for href in re.findall(r'"(/%s/releases/download/[^"]+)"' % re.escape(repo),
-                           html):
-        name = urllib.parse.unquote(href.rsplit("/", 1)[-1])
-        out.setdefault(name, "https://github.com" + href)
+    url = ""
+    for href, digest in re.findall(
+            rf'"(/{re.escape(repo)}/releases/download/[^"]+)"|{_DIGEST.pattern}', html):
+        if href:
+            url = "https://github.com" + href
+            out.setdefault(urllib.parse.unquote(href.rsplit("/", 1)[-1]), url)
+        elif url:
+            _PUBLISHED[url] = digest
     return out
 
 
@@ -312,6 +442,7 @@ def release_json_html(url: str):
         return {"tag_name": t, "draft": False,
                 "prerelease": any(w in low for w in _PRE_WORDS),
                 "assets": [{"name": n, "browser_download_url": u,
+                            "digest": f"sha256:{_PUBLISHED[u]}" if u in _PUBLISHED else None,
                             "size": 0, "download_count": 0}
                            for n, u in assets.items()]}
 
@@ -339,17 +470,17 @@ def _get(url: str, timeout: int = 60, attempts: int = 3) -> bytes:
     A timeout, a dropped connection or a 5xx is retried with a pause; any
     other HTTP error is the answer and is raised as it is.
     """
-    from . import net
+    import http.client
+    import urllib.request
+    from . import net               # net imports this module
     net._https_url(url)
     req = urllib.request.Request(url, headers=UA)
     last: Exception | None = None
     for attempt in range(attempts):
         try:
-            from . import net           # net imports this module
             with urllib.request.urlopen(req, timeout=timeout,
                                         context=net.ssl_context()) as r:
-                if callable(getattr(r, "geturl", None)):
-                    net._https_url(r.geturl())
+                net.check_final_host(url, r)
                 return net.read_bounded(r)
         except urllib.error.HTTPError as e:
             if e.code in (403, 429) and urllib.parse.urlsplit(url).hostname == "api.github.com":
@@ -377,7 +508,6 @@ def _get(url: str, timeout: int = 60, attempts: int = 3) -> bytes:
             # HTTPException: the body dropped after the headers (IncompleteRead)
             last = e
             if attempt == attempts - 1:
-                from . import net
                 if net.untrusted(url.split("/")[2], e):
                     raise net.untrusted(url.split("/")[2], e) from e
                 # The same answers net.download gives (#434, #438): this is
@@ -438,13 +568,13 @@ def _json(url: str):
     try:
         age = time.time() - p.stat().st_mtime
         if age < _API_FRESH_SECONDS:
-            return json.loads(p.read_text(encoding="utf8"))
+            return note_digests(json.loads(p.read_text(encoding="utf8")))
     except (OSError, json.JSONDecodeError):
         pass
 
     try:
         raw = _get(url).decode("utf8")
-        data = json.loads(raw)
+        data = note_digests(json.loads(raw))
         try:
             _API_CACHE.mkdir(parents=True, exist_ok=True)
             p.write_text(raw, encoding="utf8")
@@ -453,7 +583,7 @@ def _json(url: str):
         return data
     except Exception as original:
         try:
-            data = json.loads(p.read_text(encoding="utf8"))
+            data = note_digests(json.loads(p.read_text(encoding="utf8")))
             age_h = int((time.time() - p.stat().st_mtime) / 3600)
         except (OSError, json.JSONDecodeError):
             # Nothing cached to fall back to: report why the LIVE call failed,
@@ -711,13 +841,15 @@ def resolve_bridge() -> tuple[str, str]:
 def resolve_upstream() -> tuple[str, str]:
     """Latest neural-upstream release: (tag, addon download url).
 
-    Falls back to the "latest" redirect when the API is out of reach and
-    nothing is cached: the route must not be unavailable just because this
-    machine has spent its anonymous allowance on the other components.
+    With the API out of reach and nothing cached, the release's own page is
+    read, and after that the "latest" redirect is taken: the route must not
+    be unavailable just because this machine has spent its anonymous
+    allowance on the other components. The redirect comes last because it
+    names no version and no hash.
     """
     global last_fallback
     try:
-        rel = _json(UPSTREAM_API)
+        rel = json_or_html(UPSTREAM_API)
     except Exception:
         last_fallback = _LATEST_REDIRECT
         return "latest", UPSTREAM_LATEST
@@ -727,17 +859,103 @@ def resolve_upstream() -> tuple[str, str]:
     raise RuntimeError(f"The neural-upstream release has no {UPSTREAM_ASSET} asset.")
 
 
+def resolve_uplift() -> tuple[str, str, str]:
+    """(tag, zip url, SHA256SUMS url or "") of the newest GITC-Uplift release.
+
+    By asset name pattern over the release list, newest first. With the
+    API out of reach, the newest zip already in the cache (its sums URL is
+    then unknown: the zip was checked when it was fetched).
+    """
+    errors: list[str] = []
+    try:
+        rels = _json(UPLIFT_API)
+        rels = [r for r in (rels if isinstance(rels, list) else [])
+                if isinstance(r, dict) and not r.get("draft") and not r.get("prerelease")]
+        rels.sort(key=lambda r: r.get("published_at") or "", reverse=True)
+        for r in rels:
+            assets = {str(a.get("name", "")): a.get("browser_download_url", "")
+                      for a in r.get("assets") or [] if isinstance(a, dict)}
+            zips = [n for n in assets if UPLIFT_ZIP_RE.match(n) and assets[n]]
+            if zips:
+                return (str(r.get("tag_name") or "?"), assets[zips[0]],
+                        assets.get(UPLIFT_SUMS, "") or "")
+        errors.append("no release carries a GITC-Uplift-<version>.zip")
+    except Exception as e:
+        errors.append(f"GitHub: {e}")
+    try:
+        from . import net
+        cached = sorted((p for p in net.cache_dir().glob("GITC-Uplift-*.zip")
+                         if UPLIFT_ZIP_RE.match(p.name)),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in cached:
+            url = net.cached_url(p)
+            if url.rsplit("/", 1)[-1] == p.name:
+                return "v" + UPLIFT_ZIP_RE.match(p.name).group(1), url, ""
+    except Exception as e:
+        errors.append(f"cache: {e}")
+    raise RuntimeError("Could not find a GITC-Uplift release: " + "; ".join(errors))
+
+
+def uplift_sum(sums_text: str, name: str) -> str:
+    """The SHA-256 SHA256SUMS.txt gives for `name`, or ""."""
+    for line in (sums_text or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip("*").rsplit("/", 1)[-1] == name \
+                and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            return parts[0].lower()
+    return ""
+
+
+def foveated_asset(rel) -> tuple[str, str] | None:
+    """(name, url) of the Standalone zip on the pinned release, or None.
+
+    A digest GitHub lists that is not the pinned one means the file was
+    replaced after the vetting: refused, never taken on trust."""
+    if not isinstance(rel, dict):
+        return None
+    assets = rel.get("assets") or []
+    for a in (assets if isinstance(assets, list) else []):
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "")
+        url = str(a.get("browser_download_url") or "")
+        low = name.lower()
+        if not url or "/" in name or "\\" in name or not low.endswith(".zip") \
+                or not low.startswith(FOVEATED_PREFIX.lower()) or FOVEATED_KIND.lower() not in low:
+            continue
+        dig = str(a.get("digest") or "").lower()
+        if dig.startswith("sha256:") and dig[7:] != FOVEATED_SHA256:
+            raise RuntimeError(f"{name} on CheekyFoveatedDLSS {FOVEATED_TAG} is not the "
+                               f"file that was vetted (GitHub lists another SHA-256 for "
+                               f"it) - not installed.")
+        return name, url
+    return None
+
+
+def resolve_foveated() -> tuple[str, str, str]:
+    """(tag, zip name, url) of the pinned CheekyFoveatedDLSS Standalone zip:
+    the release by its tag, else the fixed download URL."""
+    try:
+        rel = _json(FOVEATED_API)
+    except Exception:
+        rel = None
+    hit = foveated_asset(rel)
+    if hit:
+        return FOVEATED_TAG, hit[0], hit[1]
+    return FOVEATED_TAG, FOVEATED_ZIP, FOVEATED_DOWNLOAD
+
+
 def resolve_standalone() -> tuple[str, dict[str, str]]:
     """Latest DLSS5-Reshade-AIO release: (tag, {filename: url}).
 
-    The three release assets plus the VORT shader zip. Same fallback as
-    neural-upstream: with the API out of reach and nothing cached, GitHub's
-    "latest" download redirect still resolves each asset by name.
+    The three release assets plus the VORT shader zip. Same fallbacks as
+    neural-upstream: the release's page, then GitHub's "latest" download
+    redirect, which still resolves each asset by name.
     """
     global last_fallback
     urls = {VORT_ZIP_NAME: VORT_ZIP}
     try:
-        rel = _json(STANDALONE_API)
+        rel = json_or_html(STANDALONE_API)
     except Exception:
         last_fallback = _LATEST_REDIRECT
         # From 2.2.0 the loose files are gone from the release: the three
@@ -778,13 +996,13 @@ def resolve_standalone() -> tuple[str, dict[str, str]]:
 def resolve_remix_runtime() -> tuple[str, dict[str, str]]:
     """Latest dxvk-remix-plus-dlssnr release: (tag, {filename: url}).
 
-    Same fallback as neural-upstream and the standalone add-on: with the API
-    rate limited and nothing cached, GitHub's "latest" download redirect
-    still resolves each asset by name, so the route stays available.
+    Same fallbacks as neural-upstream and the standalone add-on: the
+    release's page, then GitHub's "latest" download redirect, which still
+    resolves each asset by name, so the route stays available.
     """
     global last_fallback
     try:
-        rel = _json(REMIX_RUNTIME_API)
+        rel = json_or_html(REMIX_RUNTIME_API)
     except Exception:
         last_fallback = _LATEST_REDIRECT
         return "latest", {n: REMIX_RUNTIME_LATEST + n

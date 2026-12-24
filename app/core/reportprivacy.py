@@ -46,7 +46,14 @@ def public_text(value, paths=()) -> str:
 
     text = re.sub(r'https?://[^\s<>`"\']+', public_url, text, flags=re.IGNORECASE)
     text = re.sub(r"\b[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "<email>", text)
-    text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", "<ip>", text)
+    def public_ipv4(match):
+        # File versions have the same four parts: 310.8.0.0 is no address.
+        try:
+            ipaddress.IPv4Address(match.group())
+            return "<ip>"
+        except ValueError:
+            return match.group()
+    text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", public_ipv4, text)
     def public_ipv6(match):
         try:
             ipaddress.IPv6Address(match.group())

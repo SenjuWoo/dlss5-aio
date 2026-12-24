@@ -14,6 +14,7 @@ one in System32 is" is a fact, and so is "the launcher started a second
 executable in another folder, and that is what draws".
 
     procs()                     every process, with its parent and path
+    paths()                     the same without the parents, for a poll
     from_folder(folder)         the ones running out of a game folder
     modules(pid)                the DLLs mapped into one, or why not
     inspect(folder, ours)       the whole answer for one game folder
@@ -31,6 +32,7 @@ import ctypes.wintypes as w
 import os
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 # Read-only rights. QUERY_INFORMATION rather than its LIMITED sibling
@@ -38,6 +40,10 @@ from pathlib import Path
 # the module list is read out of the process's own memory.
 _PROCESS_QUERY_INFORMATION = 0x0400
 _PROCESS_VM_READ = 0x0010
+# Enough for the path, and granted for processes whose module list is
+# refused, which is the point: a protected game still tells us WHICH
+# executable is running.
+_PROCESS_QUERY_LIMITED = 0x1000
 _LIST_MODULES_ALL = 0x03
 _TH32CS_SNAPPROCESS = 0x00000002
 _ERROR_ACCESS_DENIED = 5
@@ -86,6 +92,9 @@ def _api():
     k32.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(_PROCESSENTRY32)]
     k32.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR,
                                                ctypes.POINTER(w.DWORD)]
+    k32.GetProcessTimes.argtypes = [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4
+    psapi.EnumProcesses.argtypes = [ctypes.POINTER(w.DWORD), w.DWORD,
+                                    ctypes.POINTER(w.DWORD)]
     psapi.EnumProcessModulesEx.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD,
                                            ctypes.POINTER(w.DWORD), w.DWORD]
     psapi.GetModuleFileNameExW.argtypes = [w.HANDLE, w.LPVOID, w.LPWSTR, w.DWORD]
@@ -144,23 +153,64 @@ def procs() -> list[Proc]:
     return out
 
 
+_known: dict[int, tuple[int, str]] = {}   # pid -> (started, path), as paths() last saw it
+
+
+def paths() -> list[Proc]:
+    """Every process whose executable can be read, without its parent.
+
+    For the watchers, which ask every few seconds whether anything runs out
+    of a game folder: the snapshot in procs() is most of its cost and only
+    adds the parents. A path is read once per process, told apart by its
+    start time, because Windows gives a pid away again.
+    """
+    global _known
+    if not _WINDOWS:
+        return []
+    k32, psapi = _api()
+    size = 4096
+    while True:
+        pids, got = (w.DWORD * size)(), w.DWORD()
+        if not psapi.EnumProcesses(pids, ctypes.sizeof(pids), ctypes.byref(got)):
+            return []
+        if got.value < ctypes.sizeof(pids):
+            break
+        size *= 2                      # full: there may be more
+    seen = {}
+    for pid in pids[:got.value // ctypes.sizeof(w.DWORD)]:
+        h = k32.OpenProcess(_PROCESS_QUERY_LIMITED, False, pid)
+        if not h:
+            continue
+        try:
+            started, *rest = (w.FILETIME() for _ in range(4))
+            k32.GetProcessTimes(h, ctypes.byref(started), *map(ctypes.byref, rest))
+            born = started.dwHighDateTime << 32 | started.dwLowDateTime
+            old = _known.get(pid)
+            path = old[1] if old and born and old[0] == born else _path_of(h)
+        finally:
+            k32.CloseHandle(h)
+        if path:
+            seen[pid] = (born, path)
+    _known = seen
+    return [Proc(pid, 0, os.path.basename(path), path) for pid, (_born, path) in seen.items()]
+
+
+def _path_of(h) -> str:
+    size = w.DWORD(1024)
+    buf = ctypes.create_unicode_buffer(size.value)
+    return buf.value if _api()[0].QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)) else ""
+
+
 def _image_path(pid: int) -> str:
     """The executable a running process was started from, or ""."""
     if not _WINDOWS:
         return ""
     k32, _ = _api()
-    # LIMITED_INFORMATION is enough for the path and is granted for
-    # processes whose module list is refused, which is the point: a
-    # protected game still tells us WHICH executable is running.
-    h = k32.OpenProcess(0x1000, False, pid)
+    h = k32.OpenProcess(_PROCESS_QUERY_LIMITED, False, pid)
     if not h:
         return ""
     try:
-        size = w.DWORD(1024)
-        buf = ctypes.create_unicode_buffer(size.value)
-        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-            return buf.value
-        return ""
+        return _path_of(h)
     finally:
         k32.CloseHandle(h)
 
@@ -203,12 +253,23 @@ def modules(pid: int) -> Loaded:
     return got
 
 
-def _under(path: str, folder: Path) -> bool:
+def _real(path) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+# The same hundred executables are asked about for every game on every poll,
+# and resolving a path reads the disk. A path that cannot be resolved raises
+# and is not kept, so it is tried again.
+_real_exe = lru_cache(maxsize=8192)(_real)
+
+
+def _under(path: str, root: str) -> bool:
+    """Is this executable inside `root`, a folder as _real() gives it?"""
     try:
-        Path(path).resolve().relative_to(Path(folder).resolve())
-        return True
+        real = _real_exe(path)
     except (ValueError, OSError):
         return False
+    return real == root or real.startswith(root.rstrip("\\/") + os.sep)
 
 
 def from_folder(folder: Path, all_procs: list[Proc] | None = None,
@@ -225,7 +286,12 @@ def from_folder(folder: Path, all_procs: list[Proc] | None = None,
     game and is emphatically not the thing that draws.
     """
     ps = all_procs if all_procs is not None else procs()
-    mine = [p for p in ps if p.path and _under(p.path, folder)]
+    try:
+        # Resolved anew each time: a drive comes back, a junction is moved.
+        root = _real(folder)
+    except (ValueError, OSError):
+        return []
+    mine = [p for p in ps if p.path and _under(p.path, root)]
     pids = {p.pid for p in mine}
     for p in ps:
         if p.ppid in pids and p.pid not in pids and p.path:
@@ -250,6 +316,22 @@ class Sighting:
     ours: list[str] = field(default_factory=list)      # loaded from our folder
     elsewhere: list[str] = field(default_factory=list)  # same name, other folder
     missing: list[str] = field(default_factory=list)    # ours, not loaded
+    graphics: list[str] = field(default_factory=list)   # GRAPHICS names loaded
+
+
+# The graphics runtimes a process can draw with, by the name Windows loads
+# them under. Which of these are in a running game is the one answer about
+# its renderer that is not read off a file: a game set up as DirectX 11
+# whose process holds opengl32.dll and no dxgi.dll at all was never going to
+# load a dxgi proxy under any name (#682).
+GRAPHICS = ("d3d12.dll", "d3d11.dll", "d3d10.dll", "dxgi.dll", "d3d9.dll",
+            "d3d8.dll", "ddraw.dll", "opengl32.dll", "vulkan-1.dll")
+
+
+def graphics_of(got: "Loaded") -> list[str]:
+    """Which GRAPHICS names a process has loaded, from any folder."""
+    have = {os.path.basename(p).lower() for p in got.paths}
+    return [n for n in GRAPHICS if n in have]
 
 
 def inspect(folder: Path, ours: list[str], exe: str = "") -> list[Sighting]:
@@ -281,6 +363,7 @@ def inspect(folder: Path, ours: list[str], exe: str = "") -> list[Sighting]:
         got = modules(p.pid)
         s = Sighting(proc=p, loaded=got)
         if got.known:
+            s.graphics = graphics_of(got)
             for name, mine in want.items():
                 hits = got.by_name(name)
                 mine_hits = [h for h in hits
@@ -299,6 +382,14 @@ def inspect(folder: Path, ours: list[str], exe: str = "") -> list[Sighting]:
                     # missing put "not in the process: D3D12Core.dll" under
                     # a verdict about our own files (gate 1.9.1).
                     hits = [h for h in hits if not _windows_file(h)]
+                    if not hits:
+                        continue
+                if name.startswith("nvngx") and hits:
+                    # The game's own DLSS (Streamline's streamline\nvngx_dlss
+                    # .dll, an Unreal plugin's copy outside Binaries): NGX
+                    # loads it by path, so it never "got there first" - #740
+                    # was told to remove it. Only System32's could.
+                    hits = [h for h in hits if "\\system32\\" in str(h).replace("/", "\\").lower()]
                     if not hits:
                         continue
                 if hits:
@@ -323,6 +414,10 @@ _OTHER_PROCESS_DIRS = ("host64",)
 # arrives when the model first runs, so its absence beside a "no neural
 # frame yet" verdict is pending, not a fault (#232).
 ESSENTIAL = ("nvngx_dlssnr.dll",)
+# The in-game probe is ours but not the route's: it does not load on a
+# ReShade whose overlay interface differs from the one it was built against,
+# and the route works without it, so its absence is no fault of the install.
+NOT_ESSENTIAL = ("dlss5-probe.addon64", "dlss5-probe.addon32")
 
 
 def _other_process(rel: str) -> bool:
@@ -369,7 +464,7 @@ def essential(name: str, proxy: str = "", also=()) -> bool:
     DXVK's DLLs on a DXVK install, where the proxy is a Vulkan layer and
     DXVK not loading is the fault itself (#224)."""
     low = str(name).lower()
-    return low in ESSENTIAL or low.endswith((".addon64", ".addon32")) \
+    return low in ESSENTIAL or (low.endswith((".addon64", ".addon32")) and low not in NOT_ESSENTIAL) \
         or (bool(proxy) and low == str(proxy).lower()) \
         or low in {str(a).lower() for a in also or ()}
 
@@ -457,6 +552,10 @@ def remember(folder: Path, s: "Sighting") -> None:
         "elsewhere": sorted(set(s.elsewhere))[:8],
         "missing": sorted(set(s.missing)),
     }
+    # Only when the module list could be read: a record without the key
+    # says "not looked at", which is not "none loaded".
+    if s.loaded.known:
+        rec[os.path.normcase(str(Path(folder)))]["graphics"] = list(s.graphics)
     if len(rec) > _RECORD_KEEP:
         for k in sorted(rec, key=lambda k: rec[k].get("at", 0))[:-_RECORD_KEEP]:
             rec.pop(k, None)
@@ -525,7 +624,7 @@ class Recorder:
         pending: dict[str, float] = {}          # folder -> when to read it
         while not self._stop and self._want:
             try:
-                ps = procs()
+                ps = paths()
                 now = time.monotonic()
                 for key, job in list(self._want.items()):
                     if key in pending:

@@ -28,7 +28,7 @@ _gpupref.other_gpu = lambda: ""
 # --- simulate a clean machine --------------------------------
 TMP_CACHE = Path(tempfile.mkdtemp(prefix="sifir_cache_"))
 net.CACHE = TMP_CACHE                       # empty cache
-prefs.find_renodx = lambda: (None, [])      # no local renodx
+prefs.find_renodx = lambda *_a, **_k: (None, [])      # no local renodx
 print(f"temp cache      : {TMP_CACHE}")
 print("local renodx    : none (a fresh machine will not have one)")
 print()
@@ -64,7 +64,7 @@ def run(label: str, src: Path, exename: str, nested: bool) -> bool:
 
     # renodx surumunu acikca vererek aynayi zorla (yerel dosya missing zaten)
     opt = installer.Options(renodx="4.60", keep_game_dlss=False)
-    rep = installer.install(g, opt, on_log=lambda t: print("   ", t))
+    installer.install(g, opt, on_log=lambda t: print("   ", t))
 
     idir = g.install_dir
     x64 = g.bitness == 64

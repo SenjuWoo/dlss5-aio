@@ -17,7 +17,7 @@ have a Remix mod" instead of a list of games they do not have.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -34,6 +34,11 @@ class RemixMod:
     # publish a small proxy instead and their own INSTALL file then asks for
     # NVIDIA's runtime and a manual rename - those stay a link.
     installable: bool = False
+
+    @property
+    def key(self) -> str:
+        """Its name in the language files: remix.note.<key>, remix.mod.<key>."""
+        return "".join(c for c in self.patterns[0].replace(" ", "_") if c.isalnum() or c in "_-")
 
 
 # Community mods, all with a public repository. Checked 2026-09-03.
@@ -128,17 +133,11 @@ BUILT_IN: tuple = (
 
 # Where the rest are. Not scraped, just pointed at: many more projects live
 # on ModDB and in the Remix Showcase Discord, including ones with no public
-# repository at all.
+# repository at all. (the label's key, address)
 MORE = (
-    ("Every Remix project, community list", "https://www.moddb.com/rtx"),
-    ("NVIDIA's compatibility notes",
-     "https://github.com/NVIDIAGameWorks/rtx-remix/wiki/Compatibility"),
+    ("remix.more_all", "https://www.moddb.com/rtx"),
+    ("remix.more_notes", "https://github.com/NVIDIAGameWorks/rtx-remix/wiki/Compatibility"),
 )
-
-RULE_OF_THUMB = ("RTX Remix only reaches DirectX 8 and 9 games with a fixed "
-                 "function pipeline - roughly 2000 to 2005. Anything after "
-                 "2010 will not work unless someone wrote a shim for it. "
-                 "Each game needs its own mod; there is no universal one.")
 
 
 def _haystack(name: str, exe: str, folder: str) -> str:

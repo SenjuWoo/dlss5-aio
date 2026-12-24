@@ -1,0 +1,4 @@
+# The two packages a release build needs; requirements-build.txt is the locked list.
+# A new PyInstaller also needs the address and hash of its source in scripts/Build-Bootloader.ps1.
+PyInstaller==6.22.3
+certifi==2026.11.20

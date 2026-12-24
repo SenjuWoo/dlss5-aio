@@ -2,7 +2,7 @@
 the dlss page. Logic only - dlsspage draws it.
 
 Every folder walk, download and file swap runs on a worker; the page reads
-the last scan from %LOCALAPPDATA%\\dlss5-autopilot\\dlss-scan.json, so it opens
+the last scan from %LOCALAPPDATA%\\dlss5-aio\\dlss-scan.json, so it opens
 with its rows at once and is usable while a new scan runs.
 """
 from __future__ import annotations
@@ -13,29 +13,46 @@ import time
 from pathlib import Path
 
 from .. import dlssupdate as du
-from .. import log, watch
+from .. import foldertree, i18n, log, runtimecatalog, watch
+from .shell import LiveText, from_engine
 
 # A scan older than this is run again when the page opens: NVIDIA publishes
 # a few builds a year, and a launcher can put an old file back any day.
 RESCAN_AFTER = 24 * 3600
+
+# What dlssupdate says about a file it left alone, or why it did not start.
+# A line that names a path or Windows' own reason stays as it was printed.
+ENGINE_SAYS = ("dlss.eng_running", "dlss.eng_running_why", "dlss.eng_none", "dlss.eng_offline", "dlss.eng_current",
+               "dlss.eng_install", "dlss.eng_gone", "dlss.eng_no_build", "dlss.eng_unread", "dlss.eng_needs",
+             "dlss.eng_mod", "dlss.eng_tool", "dlss.eng_outside", "dlss.eng_not_that_build", "dlss.eng_over_install",
+             "dlss.eng_over_changed", "dlss.eng_under_install", "dlss.eng_no_backup", "dlss.eng_both_gone",
+             "dlss.eng_full", "dlss.eng_full_same", "dlss.eng_no_write", "dlss.eng_no_replace",
+             "dlss.eng_no_put_back")
 
 
 def _first_line(text: str) -> str:
     return (str(text).strip().splitlines() or [""])[0]
 
 
+def waits(r) -> bool:
+    """Is this game left out of "update all"? An anti-cheat, a game that is
+    only played online, one the person keeps as it is, one that is running."""
+    return bool(r["anticheat"] or r["online_only"] or r["held"] or r["running"])
+
+
 class DlssControl:
     # ------------------------------------------------------------ state
+    dlss_data: dict | None = None     # the last scan, loaded on first use
+
     def _dlss_init(self) -> None:
-        self.dlss_data: dict | None = None     # the last scan, loaded on first use
         self.dlss_scanning = False
         self.dlss_seen = (0, 0, "")            # (games read, of, the one being read)
         self.dlss_job: str | None = None       # folder being updated or restored
         self.dlss_pct = -1                     # download progress of that job
         self.dlss_queue: list[str] = []        # folders "update all" still has to do
         self.dlss_results: dict[str, tuple[bool, str]] = {}
-        self.dlss_pending: str | None = None    # a game page's update waiting for a scan to end
         self.dlss_batch: dict | None = None     # what "update all" did so far
+        self._dlss_cards: dict[str, tuple] = {}  # what _dlss_known worked out, by folder
         self.dlss_reread_q: list = []           # games dlss_reread still has to read
         self._dlss_rereading = False            # the one worker draining that queue
         self._dlss_rq_lock = threading.Lock()
@@ -55,8 +72,7 @@ class DlssControl:
             hid = self.hidden()
         except Exception:
             hid = set()
-        return [g for g in self.all_games if getattr(g, "kind", "game") != "video" and g.exe
-                and str(g.folder) not in hid]
+        return [g for g in self.all_games if g.exe and str(g.folder) not in hid]
 
     @staticmethod
     def _dlss_stamp(g) -> float:
@@ -79,7 +95,7 @@ class DlssControl:
                         family=d.get("family") if d.get("family") in du.FILE_OF else "dlss",
                         version=str(d.get("version") or ""), state=str(d.get("state") or du.ORIGINAL),
                         original=str(d.get("original") or ""), label=str(d.get("label") or ""),
-                        backup=Path("backup") if d.get("backup") else None)
+                        backup=Path("backup") if d.get("backup") else None, origin=str(d.get("origin") or ""))
 
     def dlss_newest(self) -> dict:
         n = self.dlss_state().get("newest")
@@ -99,13 +115,45 @@ class DlssControl:
         return {"g": g, "entries": entries, "behind": behind, "blocked": blocked, "news": news,
                 "anticheat": str(info.get("anticheat") or ""), "running": str(info.get("running") or ""),
                 "anticheat_found": str(info.get("anticheat_found") or ""),
+                "held": du.held(g), "online": str(info.get("online") or ""),
+                "online_only": bool(info.get("online_only")),
                 "restorable": any(e.backup is not None or e.state == du.UPDATED for e in entries)}
+
+    def _dlss_known(self, g) -> tuple[str, bool]:
+        """(the upscaler on the game's card, is one of its files behind),
+        kept until this game or the newest builds are read again."""
+        info = (self.dlss_state().get("games") or {}).get(str(g.folder))
+        if not isinstance(info, dict):
+            return "", False
+        news = self.dlss_state().get("newest")
+        kept = self._dlss_cards.get(str(g.folder))
+        if kept is not None and kept[0] is info and kept[1] is news:
+            return kept[2]
+        got = ("", False)
+        r = self.dlss_row(g)
+        if r is not None:
+            for first, words in (("dlss", "DLSS"), ("dlssg", "DLSS"), ("fsr", "FSR"), ("xess", "XeSS")):
+                e = next((x for x in r["entries"] if x.family.startswith(first) and x.version), None)
+                if e is not None:
+                    got = (f"{words} " + ".".join(e.version.split(".")[:3]), bool(r["behind"]))
+                    break
+            else:
+                got = ("", bool(r["behind"]))
+        self._dlss_cards[str(g.folder)] = (info, news, got)
+        return got
+
+    def dlss_badge(self, g) -> tuple[str, bool]:
+        return self._dlss_known(g)
+
+    def dlss_late(self, g) -> bool:
+        """A newer build is out for a file this game ships."""
+        return self._dlss_known(g)[1]
 
     @staticmethod
     def _dlss_rank(r) -> tuple:
         # what can be updated now first, then what is behind but needs a look
-        # (anti-cheat, running), then the rest
-        now = bool(r["behind"] and not r["anticheat"] and not r["running"])
+        # (anti-cheat, online, running), then the rest
+        now = bool(r["behind"] and not waits(r))
         return (not now, not r["behind"], r["g"].name.lower())
 
     def dlss_rows(self) -> list[dict]:
@@ -118,29 +166,16 @@ class DlssControl:
         return rows
 
     def dlss_todo(self) -> list[dict]:
-        """What "update all" takes: behind, no anti-cheat, not running."""
-        return [r for r in self.dlss_rows() if r["behind"] and not r["anticheat"] and not r["running"]]
+        """What "update all" takes."""
+        return [r for r in self.dlss_rows() if r["behind"] and not waits(r)]
 
-    def dlss_line(self, g) -> str:
-        """The game page's line, when this game's DLSS is behind: "dlss 3.7.20 -> 310.9.1"."""
-        try:
-            r = self.dlss_row(g)
-        except Exception:
-            return ""
-        if not r or not r["behind"]:
-            return ""
-        e = r["behind"][0]
-        new = r["news"].get(e.family, {}).get("version", "")
-        n = len({x.family for x in r["behind"]}) - 1
-        more = f" and {n} more" if n > 0 else ""
-        name = du.LABEL.get(e.family, e.family)
-        held = f" - {r['anticheat'].lower()}" if r["anticheat"] else ""
-        return f"{name} {e.version} -> {new}{more}{held}"
-
-    def dlss_line_quiet(self, g) -> bool:
-        """An anti-cheat game's line is drawn without the accent: not a suggestion."""
-        r = self.dlss_row(g)
-        return bool(r and r["anticheat"])
+    def dlss_toggle_hold(self, g) -> None:
+        """"keep its own" / "allow updates" on a game's row (#856)."""
+        on = not du.held(g)
+        du.set_held(g, on)
+        self.shell.status(LiveText(lambda: i18n.t("dlss.hold_on" if on else "dlss.hold_off", game=g.name)))
+        self.refresh("dlss")
+        self.refresh("game")
 
     def dlss_background(self) -> None:
         """At start: read the games quietly when the last read is old, so a
@@ -200,10 +235,13 @@ class DlssControl:
         # settle changes files. update() and restore() settle under busy.
         notes: list[str] = []
         stamp = self._dlss_stamp(g)
-        entries = du.scan(g, fresh=fresh)
-        ac, found = du.anticheat_info(g) if entries else ("", "")
+        with foldertree.shared():
+            entries = du.scan(g, fresh=fresh)
+            ac, found = du.anticheat_info(g) if entries else ("", "")
+            online, alone = du.online_info(g) if entries else ("", False)
         return {"name": g.name, "at": time.time(), "entries": [e.to_json() for e in entries],
                 "anticheat": ac, "anticheat_found": found, "stamp": stamp,
+                "online": online, "online_only": alone,
                 "running": du.running(g, procs) if entries else "", "notes": notes}
 
     def dlss_reread(self, g) -> None:
@@ -262,13 +300,13 @@ class DlssControl:
         if self.dlss_scanning or self.dlss_job:
             return
         if self.busy:
-            self.shell.status("another job is running - the games are read when it ends")
+            self.shell.status(i18n.t("dlss.wait_job_scan"))
             return
         if getattr(self, "scanning", False):
             # The library scan re-reads games while this would read them: a
             # game mid-enrich has no bitness yet, and was counted "32-bit
             # skipped" for a day. Read once the library is done.
-            self.shell.status("the library is being read - the dlss files are read when it ends")
+            self.shell.status(i18n.t("dlss.wait_library"))
             self._dlss_after_library(fresh)
             return
         gs = self._dlss_games()
@@ -316,7 +354,9 @@ class DlssControl:
             # an unread bitness is neither checked nor skipped: not in `seen`,
             # so the game is read once the library knows it
             self.q.put(("dlssscanned", {"at": time.time(), "newest": news, "games": out, "x86": x86,
-                                        "seen": [str(g.folder) for g in known], "partial": partial}))
+                                        "seen": [str(g.folder) for g in known], "partial": partial,
+                                        "unread": [x.split("-")[0] for x in runtimecatalog.unread()
+                                                   if x != "offline"]}))
         threading.Thread(target=work, daemon=True).start()
 
     def _dlss_after_library(self, fresh: bool) -> None:
@@ -368,22 +408,17 @@ class DlssControl:
         du.save_cache(data)
         n = len([1 for v in data["games"].values() if v.get("entries")])
         behind = len([r for r in self.dlss_rows() if r["behind"]])
-        self.shell.status(f"dlss: {n} game{'s' if n != 1 else ''} ship it"
-                          + (f", {behind} behind nvidia's newest" if behind else ""))
+        self.shell.status(LiveText(lambda: i18n.tn("status.dlss_ship", n)
+                               + (i18n.tn("status.dlss_behind", behind) if behind else "")))
         self.refresh("dlss")
         self.refresh("game")
-        # a game page's "update" pressed while this read was running
-        pending, self.dlss_pending = self.dlss_pending, None
-        g = next((x for x in self._dlss_games() if str(x.folder) == pending), None) if pending else None
-        if g is not None:
-            self.dlss_update(g)
 
     # ------------------------------------------------------------ update / restore
     def _dlss_can_start(self) -> bool:
         if self.dlss_job or self.dlss_scanning:
             return False
         if self.busy:
-            self.shell.status("another job is running - the dlss files wait for it")
+            self.shell.status(i18n.t("dlss.wait_job"))
             return False
         return True
 
@@ -394,15 +429,21 @@ class DlssControl:
         allow = False
         if r.get("anticheat"):
             if not self.shell.ask(
-                    f"{r['anticheat']} - update anyway?",
-                    f"{g.name} ships {r['anticheat']}"
-                    + (f" ({r['anticheat_found']})" if r.get("anticheat_found") else "")
-                    + ". An anti-cheat can read a changed DLSS file as "
-                    f"tampering, and online that can mean a ban. The game's own files are kept either way.",
-                    "update anyway", "cancel", danger=True):
+                    i18n.t("ask.dlss_ac.title", anticheat=r["anticheat"]),
+                    i18n.t("ask.dlss_ac.body", game=self.shown_name(g), anticheat=str(r["anticheat"])
+                           + (f" ({r['anticheat_found']})" if r.get("anticheat_found") else "")),
+                    i18n.t("btn.update_anyway"), i18n.t("btn.cancel"), danger=True):
                 return
             allow = True
             # the question is modal, but timers are not: a job may have begun meanwhile
+            if not self._dlss_can_start():
+                return
+        elif r.get("held"):
+            if not self.shell.ask(
+                    i18n.t("ask.dlss_held.title", game=self.shown_name(g)),
+                    i18n.t("ask.dlss_held.body"),
+                    i18n.t("btn.update_anyway"), i18n.t("btn.cancel")):
+                return
             if not self._dlss_can_start():
                 return
         self._dlss_start(g, "update", families, allow)
@@ -412,29 +453,18 @@ class DlssControl:
             return
         self._dlss_start(g, "restore", None, False)
 
-    def dlss_update_from_game(self, g) -> None:
-        """The game page's link: the dlss page, with this game's update running on it.
-
-        Opening the page can start a read of every game (a day-old read, a
-        new game); the update then waits for it instead of being dropped.
-        """
-        self.shell.show("dlss")
-        if self.dlss_scanning:
-            self.dlss_pending = str(g.folder)
-            self.shell.status(f"{g.name}: the update starts when the games are read")
-            return
-        self.dlss_update(g)
-
-    def dlss_update_all(self) -> None:
+    def dlss_update_all(self, games: list | None = None) -> None:
+        """Every game that is behind, or those of `games` that are."""
         if not self._dlss_can_start():
             return
-        todo = self.dlss_todo()
+        only = {str(g.folder) for g in games} if games is not None else None
+        todo = [r for r in self.dlss_todo() if only is None or str(r["g"].folder) in only]
         if not todo:
             return
-        names = ", ".join(r["g"].name for r in todo[:4]) + (f" and {len(todo) - 4} more" if len(todo) > 4 else "")
-        if not self.shell.ask(f"update dlss in {len(todo)} game{'s' if len(todo) != 1 else ''}?",
-                              f"{names}.\n\nEach game's own files are kept beside the new ones; "
-                              f"restore original puts them back.", "update", "cancel"):
+        names = ", ".join(r["g"].name for r in todo[:4]) + (" " + i18n.tn("pc.and_more", len(todo) - 4) if len(todo) > 4 else "")
+        if not self.shell.ask(i18n.tn("ask.update_dlss.title", len(todo)),
+                              f"{names}.\n\n" + i18n.t("ask.update_dlss.body"),
+                              i18n.t("btn.update"), i18n.t("btn.cancel")):
             return
         if not self._dlss_can_start():
             return
@@ -449,7 +479,12 @@ class DlssControl:
         # of one runtime at once is how the game's own file gets lost.
         self.busy, self.action = True, "dlss"
         self.dlss_results.pop(folder, None)
-        self.shell.busy(f"{'updating' if what == 'update' else 'restoring'} dlss in {g.name}...")
+        batch = getattr(self, "dlss_batch", None)
+        words = LiveText(lambda: i18n.t("busy.dlss_update" if what == "update" else "busy.dlss_restore", game=g.name))
+        if batch is not None and self.dlss_queue:
+            self.shell.busy(words, stop=self.stop_batch)
+        else:
+            self.shell.busy(words)
         self.refresh("dlss")
         last = [0.0]
 
@@ -503,27 +538,33 @@ class DlssControl:
             data.setdefault("games", {})[folder] = row
             du.save_cache(data)
         name = (row or {}).get("name") or Path(folder).name
+        g_ = getattr(self, "game", None)
+        if rep.done and g_ is not None and str(getattr(g_, "folder", "")) == str(folder) \
+                and hasattr(self, "forget_diagnosis"):
+            # a runtime was swapped or put back: the last answer read the old one (#761's class)
+            self.forget_diagnosis()
         if rep.ok:
             # The row's own lines already show the versions; what the row adds
             # is a note the person has to know (a launcher put its file back,
             # a backup was gone), else one word.
-            done = ("updated" if what == "update" else "the game's own files are back") if rep.done else ""
-            if done:
-                text = done
-            elif rep.notes:
-                text = rep.notes[0]
-            else:
-                text = (rep.skipped or ["nothing to change"])[0]
+            line = (rep.notes + rep.skipped + [""])[0]
+
+            def words() -> str:
+                if rep.done:
+                    return i18n.t("dlss.done_update" if what == "update" else "dlss.done_restore")
+                return from_engine(line, ENGINE_SAYS) or i18n.t("dlss.done_nothing")
             self.write(f"{name}: " + "; ".join(rep.done + rep.notes + rep.skipped), "ok")
         else:
-            # the row names the file inside the game; the log keeps the whole path
-            text = rep.error.replace(folder + os.sep, "").replace(folder + "/", "").replace(folder, "the game folder")
-            if rep.done:
+            def words() -> str:
+                # the row names the file inside the game; the log keeps the whole path
+                why = from_engine(rep.error, ENGINE_SAYS).replace(folder + os.sep, "").replace(folder + "/", "")
+                why = why.replace(folder, i18n.t("dlss.game_folder"))
+                if not rep.done:
+                    return why
                 # part of it went through: say so, above the part that did not
-                moved = ", ".join(line.split("  ")[0] for line in rep.done)
-                text = f"{moved} updated; {text}"
+                return i18n.t("dlss.done_part", files=", ".join(line.split("  ")[0] for line in rep.done), why=why)
             self.write(f"{name}: " + "; ".join(rep.done + [rep.error]), "err")
-        self.dlss_results[folder] = (rep.ok, text)
+        self.dlss_results[folder] = (rep.ok, LiveText(words))
         self.busy, self.action = False, ""
         if self.dlss_batch is not None:
             if rep.ok and rep.done:
@@ -542,9 +583,9 @@ class DlssControl:
         batch, self.dlss_batch = self.dlss_batch, None
         if batch is not None:
             failed = batch["failed"]
-            self.shell.status(f"dlss: {batch['done']} updated"
-                              + (f", {len(failed)} failed - {', '.join(failed[:3])}" if failed else ""))
+            self.shell.status(LiveText(lambda: i18n.tn("dlss.batch_done", batch["done"]) + (
+                i18n.tn("dlss.batch_failed", len(failed), games=", ".join(failed[:3])) if failed else "")))
         else:
-            self.shell.status(f"{name}: {_first_line(text)}")
+            self.shell.status(LiveText(lambda: f"{name}: {_first_line(words())}"))
         self.refresh("dlss")
         self.refresh("game")

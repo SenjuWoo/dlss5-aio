@@ -32,9 +32,12 @@ LABELS = {
     "bridge":     "dlss5-bridge",
     "upstream":   "neural-upstream",
     "standalone": "standalone-dlssnr (DLSS5-Reshade-AIO)",
+    "uplift":     "GITC-Uplift",
     "feeder":     "DLSS5-Feeder",
     "optiscaler": "OptiScaler",
     "remix_runtime": "RTX Remix runtime (dxvk-remix-plus-dlssnr)",
+    "dlssnr-amd": "DLSSNR-AMD",
+    "foveated":   "CheekyFoveatedDLSS",
 }
 
 # Resolved once per process, not once per game: a library with thirty
@@ -56,10 +59,17 @@ def _latest(name: str) -> str:
         latest = sources.resolve_upstream()[0]
     elif name == "standalone":
         latest = sources.resolve_standalone()[0]
+    elif name == "uplift":
+        latest = sources.resolve_uplift()[0]
     elif name == "feeder":
         latest = sources.resolve_feeder()[0]
     elif name == "remix_runtime":
         latest = sources.resolve_remix_runtime()[0]
+    elif name == "dlssnr-amd":
+        from . import amdnr
+        latest = amdnr.resolve(64)[0]
+    elif name == "foveated":
+        latest = sources.resolve_foveated()[0]
     elif name in ("renodx", "renodx_sf", "dlssnr", "dlss", "dlssg", "dlssd"):
         entries = sources.rhi_catalog().get(name) or []
         if entries:
@@ -201,6 +211,10 @@ def check(root: Path) -> list[Item]:
 
     out: list[Item] = []
     for name, installed in have.items():
+        # 3.0: a file the person brought ("own:<hash>") has no version to be
+        # behind on, and the update keeps using it.
+        if isinstance(installed, str) and installed.startswith("own:"):
+            continue
         try:
             latest = _latest(name)
         except Exception as e:
