@@ -9,7 +9,8 @@ if (-not $OutputDir) { $OutputDir = Join-Path $repo 'dist' }
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
 [IO.Directory]::CreateDirectory($OutputDir) | Out-Null
 
-# Skip Windows Store aliases and use a real installed interpreter without changing PATH.
+# The project's own .venv first, then a real installed interpreter, never a Windows Store alias.
+if (-not $Python) { $Python = @(Join-Path $repo '.venv\Scripts\python.exe') | Where-Object { Test-Path -LiteralPath $_ } }
 if (-not $Python) {
     $candidates = @(Get-Command python.exe -All -ErrorAction SilentlyContinue | ForEach-Object Source)
     $Python = $candidates | Where-Object { $_ -notlike '*\WindowsApps\*' -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
