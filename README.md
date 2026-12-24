@@ -25,7 +25,7 @@ changes, writes down every change, and puts all of it back when you ask.
 
 | | Options | Touches |
 | --- | --- | --- |
-| **DLSS, FSR, XeSS files** | Update DLSS Super Resolution, Frame Generation and Ray Reconstruction, AMD FSR and Intel XeSS to the publishers' own signed builds, pick an older build, or lock a game so it is left alone. One game, the ones you picked, or the whole library. | the DLLs the game already has |
+| **DLSS, FSR, XeSS files** | Update DLSS Super Resolution, Frame Generation and Ray Reconstruction, AMD FSR and Intel XeSS to the publishers' own signed builds, give a game an earlier NVIDIA build, or lock it so it is left alone. One game, the ones you picked, or the whole library. | the DLLs the game already has |
 | **DLSS models** | Super Resolution model K, L, M or J and its quality mode, Ray Reconstruction model and mode, frame generation model, multi frame generation 2x to 6x or dynamic, and the newest DLSS files the driver itself holds. | the driver's profile for this game |
 | **Frame rate and latency** | Smooth Motion, low latency mode, frame cap with a suggestion for your monitor, background frame cap, vertical sync. | the driver's profile |
 | **Picture and memory** | Anisotropic and texture filtering, Resizable BAR, power mode, how Vulkan and OpenGL games are shown. | the driver's profile |
@@ -42,8 +42,9 @@ only where the row says driver; DLSS, FSR and XeSS files can be updated on any P
 
 Steam, Epic, GOG, Ubisoft Connect, EA, Battle.net, Xbox, Amazon, itch.io and other launchers,
 emulators with their games, plain `Games` folders on every local drive, and anything you add by
-hand. Tools, SDKs and dedicated servers are left out. Sort and filter by launcher, engine or
-what needs an update, choose the cover size, and Ctrl+click to change several games at once.
+hand. Tools, SDKs and dedicated servers are left out. Sort by name, launcher, graphics API, route or
+status, filter by what is installed, works or needs an update, search by name or launcher, choose the
+cover size, and Ctrl+click to change several games at once.
 
 ![The library: covers with paper tags, each with the game's DLSS version, and a banner for the games picked](docs/images/aio-library.png)
 
@@ -51,9 +52,9 @@ what needs an update, choose the cover size, and Ctrl+click to change several ga
 
 - **Before a file is replaced** the original is copied, checked byte by byte and recorded. **restore original** and **uninstall** put it back.
 - **Driver and Windows settings** are recorded with the value they had, and only taken back while the value is still the one this app wrote. What NVIDIA App, the control panel or you set since then stays.
-- **Files you edited afterwards** are kept beside the restored original, under a name containing `.dlss5-aio-displaced`.
+- **Files you edited afterwards** are kept beside the restored original, under a name containing `.dlss5-aio-displaced` (neural rendering) or `.dlss5-dlss-displaced` (DLSS, FSR and XeSS files).
 - **my PC** lists every change in force in every game, with one button that puts all of it back, and a history.
-- **A crash or power cut** in the middle leaves a record; the next start finishes or takes back what was going on.
+- **A crash or power cut** in the middle leaves a record; the next install, update or uninstall of that game first finishes it or takes it back.
 
 Games with a known anti-cheat, games that are only played online and games that are running are
 skipped by updates of the whole library. Changed DLLs and injected add-ons can get an account banned; no tool can
@@ -67,14 +68,16 @@ promise otherwise.
 2. Run **DLSS5-AIO.exe**.
 
 Windows 10 or 11, 64-bit. No installer and no Python; `_internal` has to stay beside the program.
-The app is not signed, so SmartScreen may ask once. Neural rendering needs an NVIDIA RTX card,
-and the driver options an NVIDIA card with a current driver.
+The app is not signed, so SmartScreen may ask once. Neural rendering needs an NVIDIA RTX card, or a
+Radeon RX 9000 through the DLSSNR-AMD route (RX 7000 and Radeon 700M/800M are experimental). The
+driver options need an NVIDIA card with a current driver.
 
 To check a download: its SHA256 is in `SHA256SUMS.txt` on the release page, and
 `gh attestation verify DLSS5-AIO-v3.0.0-win-x64.zip --repo SenjuWoo/dlss5-aio` traces it to the
 commit and the public build that made it.
 
-The app updates itself only when you ask. The previous build stays beside the new one as
+When a newer version is out, the app downloads it in the background and replaces itself only when
+you press the button; the help menu turns the download off. The previous build stays beside the new one as
 `DLSS5-AIO.old.exe` and `_internal.old` until the new one has started once.
 
 ## First steps
@@ -92,23 +95,24 @@ scaling, also when it moves to another monitor. English, 简体中文, русс�
 
 ## Command line
 
-Everything the window does to a game's files is also a command. A wrong option changes nothing
-and exits with code 2.
+Installing, removing, updating and restoring are also commands; picture settings and RTX Remix mods
+are set in the window. `DLSS5-AIO-cli.cmd` waits until the work is done, so `.\DLSS5-AIO-cli --scan-all > games.json`
+and the exit code work in PowerShell and in scripts: 0 is done, 1 failed, 2 a wrong option that changed nothing.
 
 | Command | Does |
 | --- | --- |
-| `DLSS5-AIO.exe --list-games` | Every game found on this PC, as JSON. |
-| `DLSS5-AIO.exe --scan-all` | The DLSS, FSR and XeSS versions of all of them, as JSON. Writes nothing. |
-| `DLSS5-AIO.exe --update-all` | Updates them, except games that are running, hidden, locked, only played online or have an anti-cheat. |
-| `DLSS5-AIO.exe --restore-all` | Puts every game's own files back. |
-| `DLSS5-AIO.exe "D:\Games\Game" --scan-dlls` | The versions in one game and the newest builds. |
-| `DLSS5-AIO.exe "D:\Games\Game" --update-dlls` | Updates one game, keeping the originals. |
-| `DLSS5-AIO.exe "D:\Games\Game" --restore-dlls` | Puts its own files back. |
-| `DLSS5-AIO.exe "D:\Games\Game" --check` | Which neural rendering routes fit, and the plan. Installs nothing. |
-| `DLSS5-AIO.exe "D:\Games\Game" --route feeder` | Installs neural rendering by that route; without `--route`, by the recommended one. A game with an anti-cheat also needs `--allow-anticheat`. |
-| `DLSS5-AIO.exe "D:\Games\Game" --remove` | Takes the installation out. |
+| `DLSS5-AIO-cli --list-games` | Every game found on this PC, as JSON. |
+| `DLSS5-AIO-cli --scan-all` | The DLSS, FSR and XeSS versions of all of them, as JSON. Writes nothing. |
+| `DLSS5-AIO-cli --update-all` | Updates them, except games that are running, hidden, locked, only played online or have an anti-cheat. |
+| `DLSS5-AIO-cli --restore-all` | Puts every game's own DLSS, FSR and XeSS files back, except in running games. Neural rendering stays; `--remove` takes it out per game. |
+| `DLSS5-AIO-cli "D:\Games\Game" --scan-dlls` | The versions in one game and the newest builds. |
+| `DLSS5-AIO-cli "D:\Games\Game" --update-dlls` | Updates one game, keeping the originals. With `--build 310.9.1` it gets that NVIDIA build instead of the newest. |
+| `DLSS5-AIO-cli "D:\Games\Game" --restore-dlls` | Puts its own files back. |
+| `DLSS5-AIO-cli "D:\Games\Game" --check` | Which neural rendering routes fit, and the plan. Installs nothing. |
+| `DLSS5-AIO-cli "D:\Games\Game" --route feeder` | Installs neural rendering by that route; without `--route`, by the recommended one. A game with an anti-cheat also needs `--allow-anticheat`. |
+| `DLSS5-AIO-cli "D:\Games\Game" --remove` | Takes the installation out. |
 
-`DLSS5-AIO.exe --help` lists every option.
+`DLSS5-AIO-cli --help` lists every option.
 
 ## File versions and where they come from
 
@@ -133,7 +137,7 @@ choose another model under **driver & Windows**.
 - **An installed route is not proof that it renders.** That depends on the game, card and driver, which is what **did it work?** is for.
 - **Close other mod managers, launchers that are updating the game, and emulators** before a change. The app locks its own work against a second copy of itself, not against other programs.
 - **The log** is `%LOCALAPPDATA%\dlss5-aio\aio.log`; **debug logging** in the help menu adds detail. **report** fills in a GitHub form with private values removed; nothing is sent until you submit it.
-- **What it asks the internet for:** the newest file versions and components from GitHub, and what worked for other players from [DLSS5-Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot)'s public list. Neither sends anything about you or your games. Looking up covers sends game names to Steam, so the app asks before the first time. The library's **view** menu turns both off.
+- **What it asks the internet for:** a newer version of the app, the newest file versions and components from GitHub, and what worked for other players from [DLSS5-Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot)'s public list. None of it sends anything about you or your games. Looking up covers sends game names to Steam, so the app asks before the first time. The library's **view** menu turns the shared results and the cover lookups off.
 - Screen capture, video and image processing are not part of this app.
 
 ## Build it yourself

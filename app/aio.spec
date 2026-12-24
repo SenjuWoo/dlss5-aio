@@ -29,6 +29,7 @@ properties = VSVersionInfo(
 # wrote, and the in-game probe once it has been built
 datas = [(str(app_dir / folder), into) for folder, into in (("lang", "lang"), ("shaders", "shaders"), ("probe/bin", "probe"))
          if (app_dir / folder).is_dir()]
+datas.append((str(app_dir / "DLSS5-AIO-cli.cmd"), "."))
 a = Analysis(
     [str(app_dir / "dlss5_aio.py")],
     pathex=[str(app_dir)],

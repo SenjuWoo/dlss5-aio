@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import sys
@@ -60,7 +61,7 @@ def main():
             for name in ("README.txt", "CHANGELOG.md", "LICENSE", "licenses/Python-LICENSE.txt",
                          "licenses/Tcl-LICENSE.txt", "licenses/Tk-LICENSE.txt", "licenses/Autopilot-MIT.txt",
                          "licenses/certifi-MPL-2.0.txt", "_internal/certifi/cacert.pem",
-                         "_internal/lang/en.json", "_internal/probe/dlss5-probe.addon64",
+                         "DLSS5-AIO-cli.cmd", "_internal/DLSS5-AIO-cli.cmd", "_internal/lang/en.json", "_internal/probe/dlss5-probe.addon64",
                          "_internal/probe/dlss5-probe.addon32"):
                 assert (folder / name).is_file(), name
             assert file_version(exe) == args.version + ".0", file_version(exe)
@@ -78,6 +79,20 @@ def main():
                     assert tuple(map(int, report["python"].split(".")[:2])) >= (3, 14), report
                     assert tuple(map(int, report["openssl"].split()[1].split(".")[:2])) >= (3, 5), report
                     print(f"python {report['python']}, {report['openssl']}")
+            # PowerShell neither waits for a program without a console nor keeps what it prints; the
+            # command file does both, with > and with $r =.
+            for shell in filter(None, (shutil.which(name) for name in ("powershell", "pwsh"))):
+                script = Path(directory) / "redirect.ps1"
+                script.write_text("& $args[0] --self-test > $args[1]\n$a = $LASTEXITCODE\n"
+                                  "$b = & $args[0] --version\n& $args[0] --unknown-option 2> $null\n"
+                                  "Write-Output \"$a|$b|$LASTEXITCODE\"\n", encoding="ascii")
+                told = Path(directory) / "self test.json"
+                result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                                         str(folder / "DLSS5-AIO-cli.cmd"), str(told)],
+                                        capture_output=True, text=True, env=env, cwd=directory, timeout=180)
+                assert result.stdout.strip() == f"0|{args.version}|2", (shell, result.stdout, result.stderr)
+                raw = told.read_bytes()
+                assert json.loads(raw.decode("utf-16" if raw[:2] == b"\xff\xfe" else "utf-8-sig"))["status"] == "ok"
             # A game named by a relative path: the bootloader's SetDllDirectoryW made 2.2.4
             # read every version as "" here. Source runs cannot see this; only the frozen exe can.
             game = Path(directory) / "Fixture Game" / "bin"
@@ -90,7 +105,7 @@ def main():
             rows = json.loads(result.stdout)["runtimes"]
             assert [(r["family"], r["version"]) for r in rows] == [("dlss", "3.7.20")], rows
     print("PASS: payload-only ZIP, licenses, fresh extraction, packaged version/self-test/invalid CLI, "
-          "relative-target runtime scan")
+          "relative-target runtime scan, output and exit code in PowerShell")
 
 
 if __name__ == "__main__":

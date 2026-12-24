@@ -315,6 +315,7 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl, PcControl):
             ("suggest", t("help.suggest"), self.suggest, ""),
             ("log", t("help.open_log"), self.shell.open_log_file, ""),
             ("debug", t("help.debug_on") if log.debug_enabled() else t("help.debug_off"), self.toggle_debug, ""),
+            ("fetch", t("help.fetch_on") if prefs.get("auto_update", True) else t("help.fetch_off"), self.toggle_fetch, ""),
             ("keys", t("help.shortcuts"), self.shortcuts, ""),
             ("palette", t("help.palette"), self.shell.open_palette, "ctrl+k"),
             ("whatsnew", t("help.whats_new"), self.shell.show_whats_new, ""),
@@ -338,6 +339,12 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl, PcControl):
         prefs.set_("debug_log", not bool(prefs.get("debug_log", False)))
         log.write("debug logging " + ("enabled" if log.debug_enabled() else "disabled"))
         self.shell.status(t("status.debug_on") if log.debug_enabled() else t("status.debug_off"))
+
+    def toggle_fetch(self) -> None:
+        """Whether a newer release is downloaded before "update now" is pressed."""
+        on = not prefs.get("auto_update", True)
+        prefs.set_("auto_update", on)
+        self.shell.status(t("status.fetch_on") if on else t("status.fetch_off"))
 
     # ------------------------------------------------------------ Ctrl+K
     PAGE_ROWS = (("library", "game", "nav.games", "ctrl+h"), ("dlss", "chip", "nav.dlss", ""),

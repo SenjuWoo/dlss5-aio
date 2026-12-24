@@ -68,7 +68,8 @@ class Pages(unittest.TestCase):
 
     # ------------------------------------------------------------ the window
     def size(self, w, h):
-        self.root.minsize(1, 1)             # the smallest one depends on the screen
+        self.root.minsize(1, 1)             # both depend on the screen, and a build
+        self.root.maxsize(8000, 8000)       # machine has one of 1024 x 768
         self.root.geometry(f"{w}x{h}+{ui_shots.OFF}+0")
         self.assertTrue(self.until(lambda: self.root.winfo_width() == w, 3), self.root.winfo_width())
         self.pump(0.15)
@@ -242,6 +243,45 @@ class Pages(unittest.TestCase):
                                     apart = box[2] <= b[0] + 1 or b[2] <= box[0] + 1 \
                                         or box[3] <= b[1] + 3 or b[3] <= box[1] + 3
                                     self.assertTrue(apart, f"{name!r} {box} and {other!r} {b}")
+
+    def test_a_build_is_chosen_from_the_files_tab(self):
+        a, g, c, k = self.app, self.games[0], self.c, self.k
+        state = dict(self.dlss_state(), builds=["310.9.16", "310.9.1"])
+        entry = state["games"][str(g.folder)]["entries"][0]
+        asked = []
+        with patch.object(a, "dlss_state", lambda: state), \
+                patch.object(du, "update", side_effect=lambda *x, **kw: asked.append((x[1], kw["build"]))
+                             or du.Report(done=["DLSS  3.7.0 -> 310.9.1"])), \
+                patch.object(a, "_dlss_read", return_value={"entries": [dict(entry, version="310.9.1")]}):
+            a.open_game(g)
+            self.assertTrue(self.until(lambda: not a.entering))
+            a.game_page.open_tab("files")
+            for dpi, size in ((144, (1350, 930)), (96, (900, 620)), (96, (1200, 760))):
+                self.scale(dpi)
+                self.size(*size)
+                for code in i18n.LANGS:
+                    a.set_language(code)
+                    self.pump(0.02)
+                    boxes = [c.bbox(tag) for tag, kind, _l in k.controls() if kind == "link"]
+                    for box in boxes:
+                        self.assertLessEqual(box[2], c.winfo_width(), (code, size))
+            a.set_language("en")
+            self.pump(0.05)
+            self.click(k.find(t("files.pick_build"), "link"))
+            self.pump(0.05)
+            self.assertTrue(k.top().tag.startswith("menu"))
+            shown = self.texts()
+            for label in (t("files.build_newest", build="310.9.16"), t("files.build_other", build="310.9.1")):
+                self.assertIn(label, shown)
+            self.key("End")
+            self.key("Return")
+            self.assertTrue(self.until(lambda: asked and not a.dlss_job, 3))
+        self.assertEqual(asked, [(("dlss", "dlssg", "dlssd"), "310.9.1")])
+        with patch.object(a, "dlss_state", lambda: state):
+            self.assertEqual(str(a.dlss_results[str(g.folder)][1]), t("dlss.done_build", build="310.9.1"))
+            self.assertEqual(a._dlss_builds([du.Entry(path=g.folder / "nvngx_dlss.dll", rel="nvngx_dlss.dll",
+                                                      family="dlss", version="310.9.1")]),
+                             [("310.9.16", False), ("310.9.1", True)])
 
     def test_a_longer_title_sends_the_link_to_the_next_line(self):
         state = self.dlss_state()

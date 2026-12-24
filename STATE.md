@@ -32,7 +32,7 @@ What is true now, for whoever works here next. History is in `CHANGELOG.md` and 
 
 1. Version in `app/core/update.py`, entry in `CHANGELOG.md`, `python scripts/check.py`, `scripts/Build-Release.ps1`.
 2. Push, wait until every check on that commit is green, look at Dependabot, code scanning and secret scanning.
-3. Tag that commit; the release workflow builds, tests and attests. Publish exactly that file and compare the public bytes.
+3. Tag that commit on `main`. The release workflow takes the ZIP that CI built, tested and attested for it, publishes it and compares the public bytes.
 
 ## Status
 

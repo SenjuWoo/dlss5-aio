@@ -19,6 +19,7 @@ from .shell import LiveText, from_engine
 # A scan older than this is run again when the page opens: NVIDIA publishes
 # a few builds a year, and a launcher can put an old file back any day.
 RESCAN_AFTER = 24 * 3600
+NVIDIA = ("dlss", "dlssg", "dlssd")
 
 # What dlssupdate says about a file it left alone, or why it did not start.
 # A line that names a path or Windows' own reason stays as it was printed.
@@ -27,7 +28,7 @@ ENGINE_SAYS = ("dlss.eng_running", "dlss.eng_running_why", "dlss.eng_none", "dls
              "dlss.eng_mod", "dlss.eng_tool", "dlss.eng_outside", "dlss.eng_not_that_build", "dlss.eng_over_install",
              "dlss.eng_over_changed", "dlss.eng_under_install", "dlss.eng_no_backup", "dlss.eng_both_gone",
              "dlss.eng_full", "dlss.eng_full_same", "dlss.eng_no_write", "dlss.eng_no_replace",
-             "dlss.eng_no_put_back")
+             "dlss.eng_no_put_back", "dlss.eng_in_use")
 
 
 def _first_line(text: str) -> str:
@@ -101,6 +102,15 @@ class DlssControl:
         n = self.dlss_state().get("newest")
         return n if isinstance(n, dict) else {}
 
+    def _dlss_builds(self, entries: list) -> list[tuple[str, bool]]:
+        """[(version, every DLSS file here is that one)] a game can be given,
+        newest first. Empty when there is nothing to choose or to put it in."""
+        known = [str(b) for b in self.dlss_state().get("builds") or []]
+        mine = [e for e in entries if e.family in NVIDIA and e.state not in (du.INSTALL, du.MISSING) and not e.origin]
+        if len(known) < 2 or not mine:
+            return []
+        return [(b, all(e.version == b for e in mine)) for b in known]
+
     def dlss_row(self, g) -> dict | None:
         """What the last scan said about this game, with the page's verdicts added."""
         info = (self.dlss_state().get("games") or {}).get(str(g.folder))
@@ -113,6 +123,7 @@ class DlssControl:
         blocked = [e for e in late if du.missing_dependency(e, entries, news.get(e.family))]
         behind = [e for e in late if e not in blocked]
         return {"g": g, "entries": entries, "behind": behind, "blocked": blocked, "news": news,
+                "builds": self._dlss_builds(entries),
                 "anticheat": str(info.get("anticheat") or ""), "running": str(info.get("running") or ""),
                 "anticheat_found": str(info.get("anticheat_found") or ""),
                 "held": du.held(g), "online": str(info.get("online") or ""),
@@ -335,6 +346,10 @@ class DlssControl:
             except Exception:
                 log.exception("reading NVIDIA's newest DLSS builds")
             try:
+                builds = du.builds()
+            except Exception:
+                builds = []
+            try:
                 procs = watch.procs()
             except Exception:
                 procs = []
@@ -353,7 +368,7 @@ class DlssControl:
                     log.exception(f"reading the DLSS files of {g.name}")
             # an unread bitness is neither checked nor skipped: not in `seen`,
             # so the game is read once the library knows it
-            self.q.put(("dlssscanned", {"at": time.time(), "newest": news, "games": out, "x86": x86,
+            self.q.put(("dlssscanned", {"at": time.time(), "newest": news, "builds": builds, "games": out, "x86": x86,
                                         "seen": [str(g.folder) for g in known], "partial": partial,
                                         "unread": [x.split("-")[0] for x in runtimecatalog.unread()
                                                    if x != "offline"]}))
@@ -422,7 +437,11 @@ class DlssControl:
             return False
         return True
 
-    def dlss_update(self, g, families=None) -> None:
+    def dlss_pick(self, g, build: str) -> None:
+        """One of NVIDIA's builds by its version, older or newer."""
+        self.dlss_update(g, NVIDIA, build)
+
+    def dlss_update(self, g, families=None, build: str = "") -> None:
         if not self._dlss_can_start():
             return
         r = self.dlss_row(g) or {}
@@ -438,7 +457,7 @@ class DlssControl:
             # the question is modal, but timers are not: a job may have begun meanwhile
             if not self._dlss_can_start():
                 return
-        elif r.get("held"):
+        elif r.get("held") and not build:
             if not self.shell.ask(
                     i18n.t("ask.dlss_held.title", game=self.shown_name(g)),
                     i18n.t("ask.dlss_held.body"),
@@ -446,7 +465,7 @@ class DlssControl:
                 return
             if not self._dlss_can_start():
                 return
-        self._dlss_start(g, "update", families, allow)
+        self._dlss_start(g, "update", families, allow, build)
 
     def dlss_restore(self, g) -> None:
         if not self._dlss_can_start():
@@ -472,7 +491,7 @@ class DlssControl:
         self.dlss_batch = {"done": 0, "failed": []}
         self._dlss_start(todo[0]["g"], "update", None, False)
 
-    def _dlss_start(self, g, what: str, families, allow: bool) -> None:
+    def _dlss_start(self, g, what: str, families, allow: bool, build: str = "") -> None:
         folder = str(g.folder)
         self.dlss_job, self.dlss_pct = folder, -1
         # The same flag install, autopilot and uninstall wait for: two writers
@@ -497,7 +516,7 @@ class DlssControl:
         def work():
             try:
                 if what == "update":
-                    rep = du.update(g, families, allow_anticheat=allow, progress=prog)
+                    rep = du.update(g, families, build=build or None, allow_anticheat=allow, progress=prog)
                 else:
                     rep = du.restore(g)
             except Exception as e:
@@ -507,7 +526,7 @@ class DlssControl:
                 row = self._dlss_read(g, fresh=False)
             except Exception:
                 row = None
-            self.q.put(("dlssdone", (folder, what, rep, row)))
+            self.q.put(("dlssdone", (folder, build or what, rep, row)))
         threading.Thread(target=work, daemon=True).start()
 
     def _on_dlssprog(self, payload) -> None:
@@ -550,8 +569,10 @@ class DlssControl:
             line = (rep.notes + rep.skipped + [""])[0]
 
             def words() -> str:
+                if rep.done and what not in ("update", "restore") and what != (self.dlss_state().get("builds") or [""])[0]:
+                    return i18n.t("dlss.done_build", build=what)
                 if rep.done:
-                    return i18n.t("dlss.done_update" if what == "update" else "dlss.done_restore")
+                    return i18n.t("dlss.done_restore" if what == "restore" else "dlss.done_update")
                 return from_engine(line, ENGINE_SAYS) or i18n.t("dlss.done_nothing")
             self.write(f"{name}: " + "; ".join(rep.done + rep.notes + rep.skipped), "ok")
         else:

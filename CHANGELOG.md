@@ -9,8 +9,10 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - **my PC**: checks the graphics card, driver, Windows, graphics scheduling, Visual C++ files, overlays, folder protection and free space; shows or hides NVIDIA's DLSS label; clears shader caches; frees backups that are identical to the file in the game; lists every change in force in every game, with one button that puts all of it back; and keeps a history.
 - **OptiScaler picture controls**: render scale, output scaling, sharpness and texture sharpness per game, beside the frame cap.
 - **Several games at once**: Ctrl+click games in the library to update their DLSS files, set or take back driver settings, or hide them together. A batch can be stopped after the game it is on.
-- **Library**: three cover sizes, sorting and filters by launcher, engine and state, the DLSS version on each cover, and play from the game page.
-- **Command line**: `--list-games`, `--scan-all`, `--update-all`, `--restore-all`, with JSON output that also names a publisher that could not be reached. Any failure is one `error:` line and exit code 1.
+- **Library**: three cover sizes, sorting by launcher, graphics API, route and status, filters by state, the DLSS version on each cover, and play from the page of a game with neural rendering installed.
+- **Choose a build**: give one game an earlier DLSS build signed by NVIDIA when the newest does not suit it, in the window or with `--update-dlls --build`. "Update all" then leaves that game alone.
+- The background download of a new version of this app can be turned off in the help menu.
+- **Command line**: `--list-games`, `--scan-all`, `--update-all`, `--restore-all`, with JSON output that also names a publisher that could not be reached. A failure ends with exit code 1 and an `error:` line; these four put it in the JSON. `DLSS5-AIO-cli.cmd` beside the program waits for the result, for scripts and for `>` in PowerShell.
 - The installer engine is up to date with DLSS5-Autopilot 3.0.1, with this fork's recovery rules kept.
 
 **Safer**

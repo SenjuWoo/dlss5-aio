@@ -32,6 +32,8 @@
   "help.issues": "problemas e respostas",
   "help.debug_on": "log de depuração: ligado",
   "help.debug_off": "log de depuração: desligado",
+  "help.fetch_on": "baixar versões novas: ligado",
+  "help.fetch_off": "baixar versões novas: desligado",
 
   "keys.title": "teclado",
   "keys.arrow_keys": "setas",
@@ -480,6 +482,8 @@
   "status.dlss_behind": {"one": ", {n} com atualizações", "other": ", {n} com atualizações"},
   "status.debug_on": "log de depuração ligado: o arquivo de log recebe mais detalhes",
   "status.debug_off": "log de depuração desligado",
+  "status.fetch_on": "a versão nova deste aplicativo é baixada quando sai; só inicia quando você aperta o botão",
+  "status.fetch_off": "o aplicativo só avisa que há versão nova; ela é baixada quando você aperta atualizar",
   "status.layer_cleaned": "removida: nossa camada ReShade Vulkan da lista de todos os usuários (não resta nenhuma instalação Vulkan)",
   "status.work_refused": "a área útil não foi alterada: {why}",
 
@@ -623,6 +627,7 @@
   "dlss.wait_library": "a biblioteca está sendo lida - os arquivos dlss são lidos quando terminar",
   "dlss.wait_job": "outra tarefa está em andamento - os arquivos dlss esperam ela terminar",
   "dlss.done_update": "atualizado",
+  "dlss.done_build": "DLSS {build} está no lugar. \"Atualizar tudo\" agora deixa este jogo como está.",
   "dlss.done_restore": "os arquivos do próprio jogo estão de volta",
   "dlss.done_nothing": "nada para mudar",
   "dlss.done_part": "atualizado: {files}; {why}",
@@ -653,6 +658,7 @@
   "dlss.eng_no_write": "O Windows não deixou gravar em {folder} ({why}). Feche o jogo e o launcher dele; se continuar recusando, a pasta precisa de permissão de administrador.",
   "dlss.eng_no_replace": "O Windows não deixou trocar {path} ({why}). Nada foi alterado. Feche o jogo e o launcher dele; de um arquivo somente leitura é preciso tirar esse atributo.",
   "dlss.eng_no_put_back": "O Windows não deixou trocar {path} ({why}). Nada foi alterado. Feche o jogo e o launcher dele.",
+  "dlss.eng_in_use": "{files}: aberto em outro programa, não foi possível ler. Feche-o e tente de novo.",
 
   "shell.log": "log",
 
@@ -1343,6 +1349,10 @@
   "page.no_history": "Nada foi alterado neste jogo ainda.",
 
   "files.update_n": {"one": "atualizar {n} arquivo", "other": "atualizar {n} arquivos"},
+  "files.pick_build": "escolher uma versão",
+  "files.pick_tip": "Outra versão do DLSS assinada pela NVIDIA, para um jogo que não se dá bem com a mais nova. Os arquivos próprios do jogo ficam guardados.",
+  "files.build_newest": "DLSS {build}, a mais nova",
+  "files.build_other": "DLSS {build}",
   "files.all_newest": "Tudo na versão mais recente do fabricante.",
   "files.anticheat": "{name} protege este jogo. Um arquivo alterado pode acabar em banimento, então os arquivos só são atualizados se você mandar.",
   "files.only_64": "Jogo de 32 bits: os arquivos mais novos dos fabricantes só existem em 64 bits.",

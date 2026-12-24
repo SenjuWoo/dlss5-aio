@@ -61,15 +61,45 @@ class Product(unittest.TestCase):
             def __init__(self, *args, **words):
                 asked.update({key: words[key] for key in ("datas", "excludes", "name") if key in words})
                 self.pure = self.scripts = self.binaries = self.datas = []
-        exec(compile((ROOT / "aio.spec").read_text(encoding="utf-8"), "aio.spec", "exec"),
-             {"SPECPATH": str(ROOT), "Analysis": Step, "PYZ": Step, "EXE": Step, "COLLECT": Step})
+        import types
+        from unittest.mock import MagicMock, patch
+        # the tests run without the build tools
+        stand_in = types.ModuleType("versioninfo")
+        for name in ("FixedFileInfo", "StringFileInfo", "StringStruct", "StringTable", "VarFileInfo", "VarStruct",
+                     "VSVersionInfo"):
+            setattr(stand_in, name, MagicMock())
+        with patch.dict(sys.modules, {"PyInstaller": types.ModuleType("PyInstaller"),
+                                      "PyInstaller.utils": types.ModuleType("utils"),
+                                      "PyInstaller.utils.win32": types.ModuleType("win32"),
+                                      "PyInstaller.utils.win32.versioninfo": stand_in}):
+            exec(compile((ROOT / "aio.spec").read_text(encoding="utf-8"), "aio.spec", "exec"),
+                 {"SPECPATH": str(ROOT), "Analysis": Step, "PYZ": Step, "EXE": Step, "COLLECT": Step})
         carried = {into: Path(source) for source, into in asked["datas"]}
         self.assertEqual(carried["lang"], ROOT / "lang")
         self.assertEqual(carried["shaders"], ROOT / "shaders")
+        self.assertEqual(carried["."], ROOT / "DLSS5-AIO-cli.cmd")
         self.assertEqual("probe" in carried, (ROOT / "probe" / "bin").is_dir())
         self.assertEqual(asked["name"], "DLSS5-AIO")
         for name in asked.get("excludes", []):
             self.assertTrue((ROOT / Path(*name.split("."))).with_suffix(".py").exists(), f"{name} is not in the tree")
+
+    def test_an_update_from_an_earlier_build_gets_the_command_file(self):
+        import tempfile
+        from unittest.mock import patch
+
+        from core import selfupdate
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as bundle, \
+                patch.object(sys, "_MEIPASS", bundle, create=True):
+            Path(bundle, selfupdate.CLI).write_bytes((ROOT / selfupdate.CLI).read_bytes())
+            other = Path(folder, "renamed.exe")
+            selfupdate.command_file(other)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            selfupdate.command_file(Path(folder, "DLSS5-AIO.exe"))
+            put = Path(folder, selfupdate.CLI)
+            self.assertEqual(put.read_bytes(), (ROOT / selfupdate.CLI).read_bytes())
+            put.write_bytes(b"mine")
+            selfupdate.command_file(Path(folder, "DLSS5-AIO.exe"))
+            self.assertEqual(put.read_bytes(), b"mine")
 
     def test_a_frozen_build_finds_its_words(self):
         import tempfile

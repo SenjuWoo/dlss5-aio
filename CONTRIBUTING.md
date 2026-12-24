@@ -19,7 +19,7 @@ python app\dlss5_aio.py
 python scripts\check.py
 ```
 
-`check.py` is what CI runs: lint (if `ruff` is installed), documents and links, and every test. The tests use an empty
+`check.py` is what CI runs: lint (if `ruff` is installed), documents and links, and every test that runs offline. They use an empty
 profile and never go online. `python scripts\check.py scan` runs only the files with that word in their name. A bug fix
 comes with a test that fails without it.
 
@@ -33,8 +33,8 @@ python -m pip install --require-hashes -r requirements-build.txt
 
 ## Translations
 
-The words of the window are in `app/lang`, one file per language, with `en.json` as the original. A missing entry shows
-the English text, so a partial translation works. `python app\_tools\i18n_check.py` lists what is missing or left over.
+The words of the window are in `app/lang`, one file per language, with `en.json` as the original. Every file needs
+every entry of `en.json`; `python scripts\check.py i18n` names what is missing, left over or has lost a placeholder.
 
 ## Security problems
 

@@ -14,7 +14,7 @@ my PC       checks this PC, lists every change in force, and puts all of it
 Everything can be undone: "restore original" for DLSS files, "uninstall" for
 neural rendering, "put back" for driver and Windows settings. Files you edited
 afterwards are kept beside the restored ones, under a name that contains
-.dlss5-aio-displaced.
+-displaced.
 
 Close the game, launchers that are updating it, emulators and other mod
 managers before you change a game.

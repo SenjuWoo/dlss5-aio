@@ -51,6 +51,48 @@ class Failures(Command):
             self.assertEqual(err, f"error: {error}\n" if str(error) else "error: ValueError\n")
             kept.assert_called_once()
 
+    def test_output_nobody_reads_does_not_fail_the_command(self):
+        """PowerShell closes the pipe of a program without a console at once."""
+        class Gone(io.StringIO):
+            def write(self, _text):
+                raise OSError(22, "Invalid argument")
+            flush = write
+        out = entry._Output(Gone())
+        with patch.object(log, "write") as said:
+            print("a line", file=out, flush=True)
+            print("another", file=out, flush=True)
+        said.assert_called_once()
+        self.assertEqual(out.getvalue(), "")        # everything else is the stream's own
+
+    def test_a_target_without_a_game_is_one_line(self):
+        for command in ("--scan-dlls", "--update-dlls", "--restore-dlls"):
+            code, out, err = self.run_main(self.root / "nothing here", command)
+            self.assertEqual((code, out), (1, ""))
+            self.assertEqual(err, f"error: no executable found in {self.root / 'nothing here'}\n")
+
+    def test_a_build_is_checked_before_anything_is_read(self):
+        (self.root / "Game.exe").write_bytes(dll())
+        with patch.object(du, "builds", return_value=["310.9.16", "310.9.1"]), \
+                patch.object(du, "update", return_value=du.Report()) as update:
+            code, _out, err = self.run_main(self.root, "--update-dlls", "--build", "1.0")
+            self.assertEqual(code, 2)
+            self.assertIn("310.9.16, 310.9.1", err)
+            self.assertEqual(self.run_main(self.root, "--scan-dlls", "--build", "310.9.1")[0], 2)
+            update.assert_not_called()
+            self.assertEqual(self.run_main(self.root, "--update-dlls", "--build", "310.9.1")[0], 0)
+        self.assertEqual(update.call_args.args[1:], (("dlss", "dlssg", "dlssd"), "310.9.1"))
+
+    def test_dxvk_is_not_announced_where_it_is_not_used(self):
+        (self.root / "Game.exe").write_bytes(dll())
+        game = games.Game("Game", self.root, self.root / "Game.exe", 64, "DX11")
+        for route, said, other in ((dlss.OPTI, "--dxvk does not apply", "will render on Vulkan"),
+                                   (dlss.FEEDER, "will render on Vulkan", "--dxvk does not apply")):
+            found = dlss.Support(native_dlss=True, evidence=[], recommended=route, options=[route], reason="")
+            with patch.object(games, "manual", return_value=game), patch.object(dlss, "detect", return_value=found):
+                _code, out, _err = self.run_main(self.root, "--check", "--dxvk", "--no-gpu-pref")
+            self.assertIn(said, out)
+            self.assertNotIn(other, out)
+
     def test_a_publisher_that_did_not_answer_is_named(self):
         with patch.object(entry, "_library", return_value=[]), patch.object(entry, "_hidden", return_value=set()), \
                 patch.object(du, "newest", return_value={}), \

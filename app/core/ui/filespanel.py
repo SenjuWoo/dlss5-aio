@@ -45,7 +45,7 @@ class FilesPanel:
         busy = bool(a.dlss_job or a.dlss_scanning or a.busy)
         job = a.dlss_job == str(g.folder)
         # the action first: what the list below calls for
-        bx = x
+        bx, top = x, y
         if job:
             pct = a.dlss_pct
             b = k.button(x, y, T.px(200), t("busy.working") if pct < 0 else f"{pct}%", None, glyph="refresh",
@@ -75,6 +75,8 @@ class FilesPanel:
             links.append((t("dlss.allow") if row["held"] else t("dlss.keep_own"), lambda: a.dlss_toggle_hold(g),
                           "check" if row["held"] else "hide",
                           t("dlss.tip_allow") if row["held"] else t("dlss.tip_keep_own")))
+        if row["builds"]:
+            links.append((t("files.pick_build"), None, "chip", t("files.pick_tip")))
         links.append((t("dlss.check_again"), lambda: a.dlss_reread(g), "refresh", ""))
         if not acts_drawn(bx, x) and is_newest(row):
             k.glyph(x, y + T.px(22), "check", T.OK, 12, anchor="w", tags=tags)
@@ -83,6 +85,10 @@ class FilesPanel:
             bx += T.px(26) + T.width(t("files.all_newest"), T.mono(11, True)) + T.px(12)
         bx += T.px(12)
         for label, cmd, glyph, tip in links:
+            if bx > x and bx + T.width(label, T.mono(9)) + T.px(22) > x + w:
+                bx, y = x, y + T.px(48 if y == top else 30)
+            if cmd is None:
+                cmd = lambda at=bx, under=y + T.px(40): self._builds(g, row["builds"], at, under)
             _tag, wide = k.link(bx, y + T.px(22), label, cmd if not busy else (lambda: None), glyph=glyph,
                                 colour=T.MUTED if not busy else T.DIM, tags=tags, tip=tip)
             bx += wide + T.px(26)
@@ -98,6 +104,14 @@ class FilesPanel:
         y = self._table(row, x, y + T.px(4), w)
         item = c.create_text(x, y, text=t("files.say"), font=T.mono(9), fill=T.DIM, anchor="nw", width=w, tags=tags)
         return c.bbox(item)[3] + T.px(20)
+
+    def _builds(self, g, builds, x, y) -> None:
+        """The menu of builds; the one that is in already cannot be picked."""
+        a = self.page.app
+        items = [(t("files.build_other" if n else "files.build_newest", build=b),
+                  lambda b=b: self.page.c.after(1, lambda: a.dlss_pick(g, b)), not there)
+                 for n, (b, there) in enumerate(builds)]
+        self.page.kit.menu(x, y, items, width=max([T.px(240)] + [T.width(i[0], T.mono(10)) + T.px(48) for i in items]))
 
     def _nothing(self, g, x, y, w) -> int:
         a, c, k = self.page.app, self.page.c, self.page.kit

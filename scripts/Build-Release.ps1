@@ -62,6 +62,7 @@ try {
 $frozen = Join-Path $buildRoot 'frozen\DLSS5-AIO'
 if (-not (Test-Path -LiteralPath (Join-Path $frozen 'DLSS5-AIO.exe'))) { throw 'PyInstaller produced no one-folder build.' }
 Copy-Item -Path (Join-Path $frozen '*') -Destination $payload -Recurse
+Copy-Item -LiteralPath (Join-Path $repo 'app\DLSS5-AIO-cli.cmd') -Destination $payload
 foreach ($name in @('START-HERE.txt', 'CHANGELOG.md', 'LICENSE', 'LICENSE.md', 'CREDITS.md')) {
     Copy-Item -LiteralPath (Join-Path $repo $name) -Destination $payload
 }
@@ -100,7 +101,6 @@ Copy-Item -LiteralPath $bundleLicense -Destination (Join-Path $notices 'certifi-
 # The shipped docs' relative source links need the referenced text alongside them.
 [IO.Directory]::CreateDirectory((Join-Path $payload 'docs')) | Out-Null
 foreach ($name in @('AUDIT.md', 'RUNTIME-SOURCES.md')) { Copy-Item -LiteralPath (Join-Path $repo ('docs\' + $name)) -Destination (Join-Path $payload 'docs') }
-Copy-Item -LiteralPath (Join-Path $repo 'app\UPSTREAM.md') -Destination (Join-Path $notices 'UPSTREAM.md')
 [IO.Directory]::CreateDirectory((Join-Path $payload 'app')) | Out-Null
 foreach ($name in @('UPSTREAM.md', 'UPSTREAM-LICENSE.txt')) { Copy-Item -LiteralPath (Join-Path $repo ('app\' + $name)) -Destination (Join-Path $payload 'app') }
 $packReadme = @"
@@ -110,7 +110,7 @@ Run DLSS5-AIO.exe, then scan or add a game.
 DLSS files updates the NVIDIA, AMD and Intel DLLs a game already has.
 A game's page holds neural rendering, driver and Windows settings, diagnosis and its history.
 My PC checks this PC and lists every change in force, with one button that puts all of it back.
-Originals are kept and checked before they go back; files you changed later stay as they are.
+Originals are kept and checked before they go back; files you changed later are kept beside them.
 Close the game and other mod managers before changing it.
 
 Log: %LOCALAPPDATA%\dlss5-aio\aio.log

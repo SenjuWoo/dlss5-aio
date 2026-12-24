@@ -32,6 +32,8 @@
   "help.issues": "问题与解答",
   "help.debug_on": "调试日志：开",
   "help.debug_off": "调试日志：关",
+  "help.fetch_on": "下载新版本：开",
+  "help.fetch_off": "下载新版本：关",
 
   "keys.title": "键盘",
   "keys.arrow_keys": "方向键",
@@ -480,6 +482,8 @@
   "status.dlss_behind": {"other": "，{n} 个可更新"},
   "status.debug_on": "调试日志已打开 - 日志文件会记录更多细节",
   "status.debug_off": "调试日志已关闭",
+  "status.fetch_on": "本应用有新版本时会自动下载；只有按下按钮后才会启用",
+  "status.fetch_off": "本应用有新版本时只会提示；按下更新后才下载",
   "status.layer_cleaned": "已移除：所有用户列表中我们的 ReShade Vulkan 层（已没有 Vulkan 安装）",
   "status.work_refused": "工作区域未更改：{why}",
 
@@ -623,6 +627,7 @@
   "dlss.wait_library": "正在读取游戏库 - 读完后再读取 dlss 文件",
   "dlss.wait_job": "另一个任务正在运行 - dlss 文件要等它结束",
   "dlss.done_update": "已更新",
+  "dlss.done_build": "已换成 DLSS {build}。“全部更新”现在会跳过此游戏。",
   "dlss.done_restore": "游戏自己的文件已放回",
   "dlss.done_nothing": "没有需要更改的",
   "dlss.done_part": "{files} 已更新；{why}",
@@ -653,6 +658,7 @@
   "dlss.eng_no_write": "Windows 拒绝写入 {folder}（{why}）。请关闭游戏和它的启动器；如果仍被拒绝，该文件夹需要管理员权限。",
   "dlss.eng_no_replace": "Windows 拒绝替换 {path}（{why}）。没有做任何更改。请关闭游戏和它的启动器；只读文件需要先取消只读属性。",
   "dlss.eng_no_put_back": "Windows 拒绝替换 {path}（{why}）。没有做任何更改。请关闭游戏和它的启动器。",
+  "dlss.eng_in_use": "{files}：正被其他程序打开，无法读取。请关闭该程序后重试。",
 
   "shell.log": "日志",
 
@@ -1343,6 +1349,10 @@
   "page.no_history": "这款游戏还没有任何更改。",
 
   "files.update_n": {"other": "更新 {n} 个文件"},
+  "files.pick_build": "选择版本",
+  "files.pick_tip": "换用 NVIDIA 签名的其他 DLSS 版本，适合与最新版本不合的游戏。游戏自带的文件会保留。",
+  "files.build_newest": "DLSS {build}（最新）",
+  "files.build_other": "DLSS {build}",
   "files.all_newest": "所有文件都是官方最新版本。",
   "files.anticheat": "这款游戏受 {name} 保护。改动过的文件可能导致封号，所以只有你同意时才会更新。",
   "files.only_64": "这是 32 位游戏：官方的新版文件只有 64 位的。",

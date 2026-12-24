@@ -38,6 +38,7 @@ from . import log, net, systools, update
 MIN_BYTES = 4 * 1024 * 1024          # a real one-file build is ~11 MB
 # PyInstaller's one-folder layout keeps the runtime beside the .exe here.
 INTERNAL = "_internal"
+CLI = "DLSS5-AIO-cli.cmd"
 
 
 class UpdateError(RuntimeError):
@@ -373,6 +374,19 @@ def old_build(current: Path) -> tuple[Path, Path]:
     return current.with_suffix(".old.exe"), current.parent / (INTERNAL + ".old")
 
 
+def command_file(current: Path) -> None:
+    """The command-line starter beside the program, which an update from 2.2.5
+    does not bring: that one swapped the program and _internal only."""
+    source = Path(getattr(sys, "_MEIPASS", "")) / CLI
+    target = current.with_name(CLI)
+    if current.name.lower() != "dlss5-aio.exe" or target.exists() or not source.is_file():
+        return
+    try:
+        shutil.copyfile(source, target)
+    except OSError as error:
+        log.write(f"{CLI} could not be written beside the program: {error}", "warn")
+
+
 def settle(version: str = "") -> list[Path]:
     """Remove the previous build once this one has proved it starts (#450).
 
@@ -389,6 +403,7 @@ def settle(version: str = "") -> list[Path]:
     current = running_exe()
     if current is None:
         return []
+    command_file(current)
     version = version or update.VERSION
     if prefs.get(SETTLED) != version:
         prefs.set_(SETTLED, version)

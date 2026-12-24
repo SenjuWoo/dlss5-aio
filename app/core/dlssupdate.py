@@ -223,6 +223,17 @@ def _is_x64(p: Path) -> bool:
         return False
 
 
+def _in_use(p: Path) -> bool:
+    """There, and not even readable: a program holds it and shares nothing."""
+    try:
+        with open(p, "rb"):
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def _install_backup(p: Path) -> Path | None:
     """The DLSS 5 install's backup beside this runtime, when it swapped it."""
     for s in (installer.BACKUP_SUFFIX,) + tuple(installer.LEGACY_BACKUP_SUFFIXES):
@@ -728,6 +739,16 @@ def newest(catalog: dict | None = None, refresh: bool = False) -> dict[str, dict
     return out
 
 
+def builds(catalog: dict | None = None) -> list[str]:
+    """The versions NVIDIA's own SDKs offer for a game's DLSS files, newest
+    first: what `update(build=)` takes. AMD's files come as a loader and
+    effects with numbers of their own, so those only move together."""
+    rows = (catalog if catalog is not None else runtimecatalog.catalog()).get("dlss") or []
+    found = {str(x.get("version") or _number(str(x.get("label", "")))) for x in rows
+             if isinstance(x, dict) and x.get("url") and "mirror" not in str(x.get("label", ""))}
+    return sorted(found - {""}, key=_ver, reverse=True)
+
+
 def missing_dependency(e: Entry, entries: list, new: dict | None) -> list[str]:
     """Files `new` needs beside `e` that the game does not have.
 
@@ -933,6 +954,9 @@ def settle(g) -> list[str]:
                 keep.append(r)            # restore puts the game's own back (invariant 6)
             else:
                 said.append(f"{name} is no longer at {r['path']}")
+            continue
+        if _in_use(p):
+            keep.append(r)                # what it is now cannot be told
             continue
         v = pe.file_version(p)
         if _matches(p, v, r) or _install_backup(p) is not None:
@@ -1190,7 +1214,9 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
 @_noted("files")
 def update(g, families=None, build: str | None = None, allow_anticheat: bool = False,
            progress=None, catalog: dict | None = None, copies: bool = False) -> Report:
-    """Replace the game's DLSS runtimes with NVIDIA's newest (or `build`).
+    """Replace the game's DLSS runtimes with NVIDIA's newest (or `build`, a
+    version, label or tag; an older one also marks the game "keep its own",
+    or the next "update all" would take it out again).
 
     `families` limits it ("dlss", "dlssg", "dlssd"); None is every outdated
     one. `progress(done, total)` follows the download. `copies` takes those
@@ -1201,6 +1227,14 @@ def update(g, families=None, build: str | None = None, allow_anticheat: bool = F
         return rep
     rep.notes += settle(g)
     entries = [e for e in scan(g) if families is None or e.family in families]
+    # not in the scan, which takes what it cannot read for another program's
+    shut = sorted({p.name for p in _candidates(g, False) if _in_use(p)
+                   and (families is None or FAMILY_OF[p.name.lower()] in families)})
+    unread = (f"{', '.join(shut)}: open in another program, so it could not be read. Close it, then try again."
+              if shut else "")
+    if not entries and unread:
+        rep.error = unread
+        return rep
     if not entries:
         rep.refused = R_NOTHING
         rep.error = "No supported 64-bit NVIDIA, AMD or Intel runtime was found to update."
@@ -1211,6 +1245,7 @@ def update(g, families=None, build: str | None = None, allow_anticheat: bool = F
         rep.error = ("The publishers' runtime build lists could not be read. "
                      "Check the connection and try again.")
         return rep
+    older = False
     for e in entries:
         if e.state == INSTALL:
             rep.skipped.append(f"{LABEL[e.family]}: set by the DLSS 5 install - change it in the game's settings")
@@ -1229,11 +1264,16 @@ def update(g, families=None, build: str | None = None, allow_anticheat: bool = F
             continue
         if build:
             pool = (catalog if catalog is not None else runtimecatalog.catalog()).get(e.family) or []
-            wanted = next((x for x in pool if x.get("label") == build or x.get("tag") == build), None)
+            wanted = next((x for x in pool if build in (x.get("label"), x.get("tag"), x.get("version"))), None)
             if wanted is None:
                 rep.skipped.append(f"{LABEL[e.family]}: no build {build}")
                 continue
+            newer = new
             new = dict(wanted, version=_number(wanted["label"]))
+            if e.version and _ver(e.version) == _ver(new["version"]):
+                rep.skipped.append(f"{LABEL[e.family]}: {e.version} is current")
+                continue
+            older = older or _ver(new["version"]) < _ver(newer["version"])
         elif not e.version:
             # No stamp read means "unknown", never "current": the line is left
             # alone, and it says why instead of claiming an empty version is new.
@@ -1260,6 +1300,9 @@ def update(g, families=None, build: str | None = None, allow_anticheat: bool = F
             if ex.kind in (R_READONLY, R_SPACE) and not rep.done:
                 rep.refused = ex.kind
             break
+    rep.error = rep.error or unread
+    if rep.done and older:
+        set_held(g, True)
     if rep.done:
         why, out = online_info(g)
         if out:

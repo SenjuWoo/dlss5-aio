@@ -125,7 +125,44 @@ from core import (community, dlss, games, gpu, installer,  # noqa: E402
                   optiscaler, prefs, reshade_ini, update)
 
 
+class _Output:
+    """stdout or stderr of a command. PowerShell closes the pipe of
+    `DLSS5-AIO.exe ... > file` without waiting for a program that has no
+    console, and a line of progress that could not be printed made the install
+    a failed one, which was then taken back. What cannot be written is lost."""
+
+    def __init__(self, stream):
+        self._stream, self._lost = stream, False
+
+    def _try(self, do, answer):
+        if not self._lost:
+            try:
+                return do()
+            except (OSError, ValueError) as error:
+                from core import log
+                self._lost = True
+                log.write(f"the output of this command could not be written any more: {error}", "warn")
+        return answer
+
+    def write(self, text):
+        return self._try(lambda: self._stream.write(text), len(text))
+
+    def flush(self):
+        return self._try(self._stream.flush, None)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 def _console() -> None:
+    _attach()
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is not None and not isinstance(stream, _Output):
+            setattr(sys, name, _Output(stream))
+
+
+def _attach() -> None:
     """The exe is built without a console window, so attach to the calling
     terminal when run from one - otherwise CLI output goes nowhere."""
     if sys.stdout is not None:
@@ -285,6 +322,10 @@ def cli(target: Path, remove: bool, check: bool, route: str = "",
     if sup.reason:
         print(f"          {sup.reason}")
     print(f"outlook : {level} - {why_rel}")
+    if use_dxvk and not installer.uses_dxvk(g, installer.Options(path=sup.recommended, dxvk=True)):
+        if dxvk:
+            print(f"note    : --dxvk does not apply to {g.api} on --route {sup.recommended}; ignored here")
+        use_dxvk = False
     if use_dxvk:
         print(f"dxvk    : yes - {need + ' closes itself when ReShade hooks it; ' if need else ''}"
               f"the game will render on Vulkan and ReShade loads as a Vulkan "
@@ -618,14 +659,18 @@ def main() -> int:
     actions.add_argument("--remove", action="store_true", help="restore the files changed by a neural installation")
     actions.add_argument("--scan-dlls", action="store_true", help="read installed runtime versions and publisher catalog")
     actions.add_argument("--update-dlls", action="store_true", help="update compatible existing runtime DLLs, keeping originals")
+    parser.add_argument("--build", default="", metavar="VERSION",
+                        help="with --update-dlls: this NVIDIA build of the DLSS files instead of the newest; "
+                             "an older one keeps the game out of --update-all")
     actions.add_argument("--restore-dlls", action="store_true", help="restore originals from runtime DLL maintenance")
     actions.add_argument("--list-games", action="store_true", help="every game found on this PC, as JSON; takes no game")
     actions.add_argument("--scan-all", action="store_true", help="the runtime versions of every game found, as JSON; writes nothing")
     actions.add_argument("--update-all", action="store_true",
                          help="update the runtime DLLs of every game found, except games with an anti-cheat, running, "
-                              "hidden or kept as they are; prints JSON")
+                              "hidden, only played online or kept as they are; prints JSON")
     actions.add_argument("--restore-all", action="store_true",
-                         help="put every game's own runtime DLLs back, except in a running game; prints JSON")
+                         help="put every game's own DLSS, FSR and XeSS files back, except in a running game; "
+                              "neural installations stay; prints JSON")
     actions.add_argument("--self-test", action="store_true", help="check critical packaged modules without changing games")
     parser.add_argument("--route", choices=dlss.ALL_ROUTES, default="", help="installation route; omitted for the recommended one")
     dxvk = parser.add_mutually_exclusive_group()
@@ -658,6 +703,8 @@ def main() -> int:
                      or args.dxvk is not None or args.vr_headset is not None or args.feed_helper or args.own
                      or args.fps_cap is not None or args.highlight_protect is not None or args.test_without_dlss
                      or args.allow_anticheat)
+    if args.build and not args.update_dlls:
+        parser.error("--build is only accepted with --update-dlls")
     if args.self_test:
         from core import dlssupdate, gamelock, net, sources
         from core.ui import app
@@ -699,7 +746,10 @@ def main() -> int:
         from core import dlssupdate as du
         g = games.manual(args.target)
         if not g.exe:
-            parser.error("no game executable was found at the requested target")
+            print(f"error: no executable found in {args.target}", file=sys.stderr)
+            return 1
+        if args.build and args.build not in du.builds():
+            parser.error(f"--build takes one of: {', '.join(du.builds())}")
         log.start(update.VERSION)
         try:
             if args.scan_dlls:
@@ -708,7 +758,8 @@ def main() -> int:
                 print(json.dumps({"game": g.name, "bitness": g.bitness, "runtimes": rows,
                                   "latest": latest}, indent=2))
                 return 0
-            report = du.restore(g) if args.restore_dlls else du.update(g)
+            report = (du.restore(g) if args.restore_dlls else
+                      du.update(g, ("dlss", "dlssg", "dlssd"), args.build) if args.build else du.update(g))
             print(json.dumps({"ok": report.ok, "done": report.done, "skipped": report.skipped,
                               "notes": report.notes, "error": report.error, "refused": report.refused}, indent=2))
             return 0 if report.ok else 1

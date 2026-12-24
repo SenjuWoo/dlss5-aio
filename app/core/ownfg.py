@@ -170,6 +170,8 @@ def identify(picked: list[Path]) -> tuple[str, dict[str, Path]]:
             raise OwnFgError("pick the .dll you downloaded (version.dll) - an .ini alone is not "
                              "enough")
     dll = dlls[0]
+    if not dll.is_file():
+        raise OwnFgError(f"{dll.name} is not there: {dll}")
     if not _is_x64_dll(dll):
         raise OwnFgError(f"{dll.name} is not a 64-bit Windows dll")
     key = ""

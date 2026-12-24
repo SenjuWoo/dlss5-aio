@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import zipfile
 from pathlib import Path
 
@@ -684,7 +685,14 @@ def _unpacked_locked(archive: Path) -> Path:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         net._copy_member(arc, info, target)
         identity = _unpacked_identity(tmp)
-        tmp.rename(out)
+        for wait in (0.2, 0.5, 1, 2, 0):
+            try:
+                tmp.rename(out)
+                break
+            except PermissionError:       # a virus scanner is still in one of the new files
+                if not wait:
+                    raise
+            time.sleep(wait)
         receipt.write_text(json.dumps(identity, sort_keys=True), encoding="utf8")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

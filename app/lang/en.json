@@ -32,6 +32,8 @@
   "help.issues": "issues and answers",
   "help.debug_on": "debug logging: on",
   "help.debug_off": "debug logging: off",
+  "help.fetch_on": "download new versions: on",
+  "help.fetch_off": "download new versions: off",
 
   "keys.title": "keyboard",
   "keys.arrow_keys": "arrows",
@@ -480,6 +482,8 @@
   "status.dlss_behind": {"one": ", {n} with updates", "other": ", {n} with updates"},
   "status.debug_on": "debug logging is on - the log file gets more detail",
   "status.debug_off": "debug logging is off",
+  "status.fetch_on": "a new version of this app is downloaded when it is out; it starts only when you press the button",
+  "status.fetch_off": "a new version of this app is only named; it is downloaded when you press update",
   "status.layer_cleaned": "removed: our ReShade Vulkan layer from the all-users list (no Vulkan install left)",
   "status.work_refused": "the work area was not changed: {why}",
 
@@ -623,6 +627,7 @@
   "dlss.wait_library": "the library is being read - the dlss files are read when it ends",
   "dlss.wait_job": "another job is running - the dlss files wait for it",
   "dlss.done_update": "updated",
+  "dlss.done_build": "DLSS {build} is in. 'update all' now leaves this game as it is.",
   "dlss.done_restore": "the game's own files are back",
   "dlss.done_nothing": "nothing to change",
   "dlss.done_part": "{files} updated; {why}",
@@ -653,6 +658,7 @@
   "dlss.eng_no_write": "Windows refused to write into {folder} ({why}). Close the game and its launcher; if it is still refused, the folder needs administrator rights.",
   "dlss.eng_no_replace": "Windows refused to replace {path} ({why}). Nothing was changed. Close the game and its launcher; a read-only file needs its attribute cleared.",
   "dlss.eng_no_put_back": "Windows refused to replace {path} ({why}). Nothing was changed. Close the game and its launcher.",
+  "dlss.eng_in_use": "{files}: open in another program, so it could not be read. Close it, then try again.",
 
   "shell.log": "log",
 
@@ -1343,6 +1349,10 @@
   "page.no_history": "Nothing has been changed for this game yet.",
 
   "files.update_n": {"one": "update {n} file", "other": "update {n} files"},
+  "files.pick_build": "choose a build",
+  "files.pick_tip": "Another DLSS build signed by NVIDIA, for a game that does not like the newest one. The game's own files stay kept.",
+  "files.build_newest": "DLSS {build}, the newest",
+  "files.build_other": "DLSS {build}",
   "files.all_newest": "Every file is the publisher's newest.",
   "files.anticheat": "{name} protects this game. A changed file can end in a ban, so it is only updated when you say so.",
   "files.only_64": "A 32-bit game: the publishers' newer files are 64-bit only.",
