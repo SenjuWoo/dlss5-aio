@@ -109,8 +109,8 @@ class PcPage(Page):
         bw = k.button_width(label, "trash", 10)
         k.button(x, y - T.px(18), bw, label, a.pc_clear_caches, glyph="trash", h=T.px(38), size=10, tags=("page",),
                  enabled=free and bool(a.pc_cache))
-        size = "\u2013" if a.pc_cache is None else f"{a.pc_cache / 1024 ** 3:.1f} GB"
-        c.create_text(x + bw + T.px(18), y + T.px(1), text=T.fit(t("pc.cache", size=size), T.mono(9), w - bw - T.px(18)),
+        said = t("pc.reading") if a.pc_cache is None else t("pc.cache", size=f"{a.pc_cache / 1024 ** 3:.1f} GB")
+        c.create_text(x + bw + T.px(18), y + T.px(1), text=T.fit(said, T.mono(9), w - bw - T.px(18)),
                       font=T.mono(9), fill=T.MUTED, anchor="w", tags=("page",))
         if a.pc_spare:
             y += T.px(48)

@@ -308,7 +308,7 @@
   "pick.renodx": "选择你下载的 renodx 插件",
   "pick.fg": "选择你下载的帧生成文件（version.dll，dlssg_for_sm86 还需要 dlssg_sm86.ini）",
   "pick.not_copied": "无法复制这些文件（{why}）",
-  "pick.type_addon": "reshade 插件",
+  "pick.type_addon": "ReShade 插件",
   "pick.type_dll_ini": "dll 和 ini",
   "pick.type_optiscaler": "OptiScaler 包",
   "pick.type_feeder": "DLSS5-Feeder 插件",

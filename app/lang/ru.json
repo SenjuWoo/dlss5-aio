@@ -308,7 +308,7 @@
   "pick.renodx": "выберите скачанный аддон renodx",
   "pick.fg": "выберите скачанные файлы генерации кадров (version.dll, а для dlssg_for_sm86 ещё и dlssg_sm86.ini)",
   "pick.not_copied": "не удалось их скопировать ({why})",
-  "pick.type_addon": "аддон reshade",
+  "pick.type_addon": "аддон ReShade",
   "pick.type_dll_ini": "dll и ini",
   "pick.type_optiscaler": "пакет OptiScaler",
   "pick.type_feeder": "аддон DLSS5-Feeder",

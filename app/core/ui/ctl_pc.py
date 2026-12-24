@@ -274,27 +274,26 @@ class PcControl:
 
     # ------------------------------------------------------------ this PC
     def pc_load(self) -> None:
-        """Every check, the shader caches' size and what is changed now."""
+        """Every check, the shader caches' size and what is changed now. Each
+        part is shown when it is read: comparing backups can mean gigabytes."""
         if self.pc_reading:
             return
         self.pc_reading = True
         games = list(self.all_games)
 
         def work():
-            out: dict = {}
             for name, read in (("pc_checks", lambda: syscheck.run({str(g.folder) for g in games})),
                                ("pc_items", lambda: putback.find(games)),
                                ("pc_label", tweaks.indicator_on), ("pc_cache", tweaks.cache_size),
                                ("pc_spare", lambda: self._pc_find_spare(games))):
                 try:
-                    out[name] = read()
+                    self.q.put(("pcread", {name: read()}))
                 except Exception as e:
                     log.exception(f"reading {name}", e)
-            self.q.put(("pcread", out))
+            self.q.put(("pcread", {"pc_reading": False}))
         threading.Thread(target=work, daemon=True).start()
 
     def _on_pcread(self, got: dict) -> None:
-        self.pc_reading = False
         for name, value in got.items():
             setattr(self, name, value)
         self.refresh("pc", soft=True)

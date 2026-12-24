@@ -154,6 +154,20 @@ class Pages(unittest.TestCase):
                         high = self.dialog(ask, self.check_card)
                         self.assertGreater(high, T.px(26), "the name was meant to need a second line")
 
+    def test_a_closed_question_leaves_no_timer_behind(self):
+        """One that fires later runs whatever callback has its name by then."""
+        def look(d, c):
+            c.update_idletasks()
+            d.kit._tip_job = c.after(450, lambda: None)
+            return set(self.root.tk.splitlist(self.root.tk.call("after", "info")))
+        before = set(self.root.tk.splitlist(self.root.tk.call("after", "info")))
+        with patch.object(self.root, "after", side_effect=self.root.after) as later:
+            during = self.dialog(lambda: self.shell.ask_text("title", "text", "name"), look)
+            left = set(self.root.tk.splitlist(self.root.tk.call("after", "info")))
+        self.assertIn(50, [call.args[0] for call in later.call_args_list])
+        own = {job for job in during - before if job in left}
+        self.assertFalse([job for job in own if "lambda" in str(self.root.tk.call("after", "info", job))])
+
     def test_a_short_question_looks_as_before(self):
         def look(d, c):
             self.check_card(d, c)

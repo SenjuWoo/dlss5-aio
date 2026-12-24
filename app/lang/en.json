@@ -308,7 +308,7 @@
   "pick.renodx": "select the renodx add-on you downloaded",
   "pick.fg": "select the frame generation files you downloaded (version.dll, and dlssg_sm86.ini for dlssg_for_sm86)",
   "pick.not_copied": "could not copy them ({why})",
-  "pick.type_addon": "reshade add-on",
+  "pick.type_addon": "ReShade add-on",
   "pick.type_dll_ini": "dll and ini",
   "pick.type_optiscaler": "OptiScaler package",
   "pick.type_feeder": "DLSS5-Feeder add-on",

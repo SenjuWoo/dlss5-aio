@@ -372,15 +372,15 @@ class GamePage(Page):
         as a wall of amber text. Split at the first ':' or ' - ' when what is
         before it is short, otherwise at a word near 56 characters."""
         line = " ".join(str(text).split())
+        paren = line.find("(")
         for sep in (": ", " - "):
             i = line.find(sep)
-            if 0 < i <= 56:
+            if 0 < i <= 56 and not 0 < paren < i < line.find(")", paren):
                 return line[:i], line[i + len(sep):]
         if len(line) <= 64:
             return line, ""
         cut = line.rfind(" ", 0, 56)
         cut = cut if cut > 20 else 56
-        paren = line.find("(")
         if 20 < paren <= cut + 1 and line.find(")", paren) > cut:
             return line[:paren].strip(), line[paren:]       # not in the middle of an aside
         return line[:cut] + "\u2026", line[cut:].strip()

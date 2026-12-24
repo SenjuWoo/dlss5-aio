@@ -116,6 +116,13 @@ class GamePageTests(unittest.TestCase):
             self.app._on_lookdiag((str(self.g.install_dir), rep, [], self.crash()))
         self.assertTrue(self.until(lambda: self.has(t("btn.install_nr_off"), "button")))
 
+    def test_a_note_is_not_split_inside_its_brackets(self):
+        split = self.app.game_page.headline
+        note = t("note.anticheat", name="NetEase anti-cheat", found="found: Game-Win64-Shipping.exe")
+        self.assertEqual(split(note)[0], "NetEase anti-cheat is installed here")
+        self.assertTrue(split(note)[1].startswith("(found: Game-Win64-Shipping.exe) - "))
+        self.assertEqual(split("driver 621.47: it faults"), ("driver 621.47", "it faults"))
+
     def test_a_crash_with_the_pass_off_too_is_answered(self):
         self.record(nr_off=True)
         installer.remember_launch_crash(self.g.install_dir, time.time() + 1, "x.dll", "0xC0000005")

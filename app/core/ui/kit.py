@@ -403,6 +403,12 @@ class Kit:
         self.c.tag_lower(r, t)
         self.c.tag_raise("kit_tip")
 
+    def close(self) -> None:
+        """Before the canvas is destroyed: what still waits for a moment goes."""
+        self._hide_tip()
+        self._waiting = []
+        self._run_waiting()
+
     def _hide_tip(self):
         if self._tip_job:
             self.c.after_cancel(self._tip_job)

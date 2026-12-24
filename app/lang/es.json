@@ -308,7 +308,7 @@
   "pick.renodx": "elige el add-on renodx que descargaste",
   "pick.fg": "elige los archivos de generación de fotogramas que descargaste (version.dll, y dlssg_sm86.ini para dlssg_for_sm86)",
   "pick.not_copied": "no se pudieron copiar ({why})",
-  "pick.type_addon": "add-on de reshade",
+  "pick.type_addon": "add-on de ReShade",
   "pick.type_dll_ini": "dll e ini",
   "pick.type_optiscaler": "paquete de OptiScaler",
   "pick.type_feeder": "add-on DLSS5-Feeder",

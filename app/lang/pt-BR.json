@@ -308,7 +308,7 @@
   "pick.renodx": "escolha o add-on renodx que você baixou",
   "pick.fg": "escolha os arquivos de geração de quadros que você baixou (version.dll, e dlssg_sm86.ini para o dlssg_for_sm86)",
   "pick.not_copied": "não foi possível copiá-los ({why})",
-  "pick.type_addon": "add-on do reshade",
+  "pick.type_addon": "add-on do ReShade",
   "pick.type_dll_ini": "dll e ini",
   "pick.type_optiscaler": "pacote do OptiScaler",
   "pick.type_feeder": "add-on DLSS5-Feeder",

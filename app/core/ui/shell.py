@@ -1389,7 +1389,7 @@ class Dialog:
         if self.entry is not None:
             field = k.field(T.px(32), h - T.px(122), w - T.px(64), "", glyph=None, value=self.entry,
                             on_enter=lambda: self._finish(field.get().strip() or None))
-            card.after(50, lambda: (field.entry.focus_set(), field.entry.select_range(0, "end")))
+            self._typing = root.after(50, lambda: (field.entry.focus_set(), field.entry.select_range(0, "end")))
         bx = w - T.px(32)
         by = h - T.px(62)
         ok_w = k.button_width(self.ok)
@@ -1514,14 +1514,20 @@ class Dialog:
         if self.done.get():
             return
         self.result = value
-        # the timer that puts it in front does not outlive it
-        first = getattr(self, "_first", None)
-        if first:
-            try:
-                self.root.after_cancel(first)
-            except (tk.TclError, ValueError):
-                pass
-            self._first = None
+        # no timer outlives it. Tcl calls one by a name made from an address,
+        # and the next dialog's callback can have that name by then.
+        for name in ("_first", "_typing"):
+            job = getattr(self, name, None)
+            if job:
+                try:
+                    self.root.after_cancel(job)
+                except (tk.TclError, ValueError):
+                    pass
+                setattr(self, name, None)
+        try:
+            self.kit.close()
+        except tk.TclError:
+            pass
         for wdg in (self.card, self.scrim):
             try:
                 wdg.grab_release()

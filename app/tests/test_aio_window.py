@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import tkinter as tk
+import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -388,6 +389,20 @@ class WindowTests(unittest.TestCase):
             self.assertIsNone(self.k.find("update", "button"))
             self.click(self.k.find("restore original", "button"))
         back.assert_called_once_with(g)
+
+    def test_my_pc_shows_each_part_when_it_is_read(self):
+        """Comparing the backups can take many seconds; the checks do not wait for it."""
+        a = self.app
+        a.pc_checks = None
+        slow = threading.Event()
+        with patch.object(a, "_pc_find_spare", side_effect=lambda games: slow.wait(20) and {}):
+            try:
+                self.shell.show("pc")
+                self.assertTrue(self.until(lambda: a.pc_checks is not None and a.pc_items is not None))
+                self.assertTrue(a.pc_reading)
+            finally:
+                slow.set()
+            self.assertTrue(self.until(lambda: not a.pc_reading))
 
     def test_spare_backups_are_removed_as_a_job(self):
         a = self.app
