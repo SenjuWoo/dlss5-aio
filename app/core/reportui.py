@@ -14,17 +14,18 @@ Nothing else was added: a form people abandon is worse than a blank one.
 from __future__ import annotations
 
 import tkinter as tk
-import tkinter.font as tkfont
 
+from .i18n import t, t_or
 from .ui import theme as T
 from .ui import win
 from .ui.kit import Button, Kit
 
-# (value written into the report, what the person reads)
+# (value written into the report - English for whoever reads it -, the key of
+# what the person reads)
 STARTED = (
-    ("it started and ran", "it started and ran"),
-    ("it started, then closed itself", "it started, then closed itself"),
-    ("it never started", "it never started"),
+    ("it started and ran", "report.ran"),
+    ("it started, then closed itself", "report.closed_itself"),
+    ("it never started", "report.never_started"),
 )
 MIN_WORDS = 3
 
@@ -45,7 +46,7 @@ class ReportDialog:
     def __init__(self, parent, game_name: str = "") -> None:
         self.answers: dict | None = None
         self.win = tk.Toplevel(parent)
-        self.win.title("report a bug")
+        self.win.title(t("help.report_bug"))
         self.win.configure(bg=T.BG)
         self.win.transient(parent)
         self.win.resizable(False, False)
@@ -61,18 +62,13 @@ class ReportDialog:
             return (c.bbox(item) or (0, 0, 0, 0))[3]
 
         y = pad
-        t = k.text(pad, y, "two questions, then the report opens", T.TEXT, 13, True,
-                   anchor="nw")
-        t = k.text(pad, bottom(t) + T.px(6),
-                   "The card, driver, route and log excerpts are filled in. Opening sends "
-                   "the prefilled details to GitHub in the URL. An issue is published "
-                   "only if you submit it there. Review the text before submitting.",
-                   T.MUTED, 9, anchor="nw", width=inner)
-        y = bottom(t) + T.px(22)
+        it = k.text(pad, y, t("report.title"), T.TEXT, 13, True, anchor="nw", width=inner)
+        it = k.text(pad, bottom(it) + T.px(6), t("report.privacy"), T.MUTED, 9, anchor="nw", width=inner)
+        y = bottom(it) + T.px(22)
 
-        t = k.text(pad, y, f"did {game_name or 'the game'} start?", T.TEXT, 10,
-                   anchor="nw", width=inner)
-        y = bottom(t) + T.px(10)
+        it = k.text(pad, y, t("report.did_start", game=game_name) if game_name else t("report.did_it_start"),
+                    T.TEXT, 10, anchor="nw", width=inner)
+        y = bottom(it) + T.px(10)
         self.started = tk.StringVar(master=self.win, value="")
         self._rows: list[tuple[str, int, int, int, int]] = []
         rh = T.px(36)
@@ -86,7 +82,7 @@ class ReportDialog:
             cx, cy = pad + T.px(22), y + rh / 2
             dot = c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=T.LINE,
                                 width=max(1, T.px(2)), fill="", tags=tag)
-            lbl = k.text(pad + T.px(40), cy, label, T.MUTED, 10, tags=tag)
+            lbl = k.text(pad + T.px(40), cy, t_or(label, value), T.MUTED, 10, tags=tag)
             # The text box has the focus, so the rows answer to ctrl+1..3.
             k.text(pad + inner - T.px(14), cy, f"ctrl+{n}", T.DIM, 8, anchor="e", tags=tag)
             self._rows.append((value, box, edge, dot, lbl))
@@ -96,12 +92,10 @@ class ReportDialog:
             y += rh + T.px(4)
         self.started.trace_add("write", lambda *_a: (self._paint_rows(), self._check()))
 
-        t = k.text(pad, y + T.px(14), "what happened?", T.TEXT, 10, anchor="nw")
-        t = k.text(pad, bottom(t) + T.px(4),
-                   "a sentence is enough: what you saw, and what you expected instead.",
-                   T.DIM, 9, anchor="nw", width=inner)
-        y = bottom(t) + T.px(8)
-        line = tkfont.Font(font=T.mono(10)).metrics("linespace")
+        it = k.text(pad, y + T.px(14), t("report.what_happened"), T.TEXT, 10, anchor="nw")
+        it = k.text(pad, bottom(it) + T.px(4), t("report.sentence"), T.DIM, 9, anchor="nw", width=inner)
+        y = bottom(it) + T.px(8)
+        line = T.in_px(T.mono(10)).metrics("linespace")
         th = line * 5 + T.px(20)
         self.text_box = c.create_rectangle(pad, y, pad + inner, y + th, fill=T.SURF,
                                            outline="")
@@ -119,9 +113,9 @@ class ReportDialog:
         y += th + T.px(34)
 
         bh = T.px(40)
-        go_label, cancel_label = "open the report", "cancel"
-        go_w = T.width(go_label, T.mono(10, True)) + T.px(44)
-        cancel_w = T.width(cancel_label, T.mono(10)) + T.px(44)
+        go_label, cancel_label = t("report.open"), t("btn.cancel")
+        go_w = k.button_width(go_label, size=10)
+        cancel_w = k.button_width(cancel_label, size=10)
         gx = pad + inner - go_w
         self.go = _Go(k, gx, y, go_w, go_label, self._ok, None, "primary", T.AMBER,
                       bh, (), False, "", 10)
@@ -182,11 +176,11 @@ class ReportDialog:
         ready = bool(self.started.get()) and len(said.split()) >= MIN_WORDS
         self.go.set(enabled=ready)
         if not self.started.get():
-            hint = "pick one above"
+            hint = t("report.pick_one")
         elif not ready:
-            hint = "a few words about what happened"
+            hint = t("report.few_words")
         else:
-            hint = "ctrl+enter opens it"
+            hint = t("report.ctrl_enter")
         self.c.itemconfigure(self.hint, text=hint)
 
     def _submit(self) -> None:

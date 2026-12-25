@@ -6,4 +6,6 @@ The portable application includes the Python/Tcl/Tk runtime needed to run it and
 
 NVIDIA, AMD and Intel DLLs, ReShade add-ons, Feeder, OptiScaler, DXVK, motion-vector providers and other route components are **not bundled in the new portable release**. They are fetched from their recorded publishers or explicitly identified community sources when needed, and retain their respective licenses. AIO's MIT license does not relicense these components or their assets.
 
-Folders 01–06 and the v1.4.8 archive are legacy references. Their component-specific licenses remain applicable; the root legacy SHA256 manifest does not establish redistribution permission or publisher provenance. Prefer upstream sources for current downloads.
+The in-game probe (`app/probe`) is this project's own ReShade add-on and is included in the release. It is compiled against the headers of [ReShade](https://github.com/crosire/reshade) (BSD-3-Clause) and [Dear ImGui](https://github.com/ocornut/imgui) (MIT) and with [stb_image_write](https://github.com/nothings/stb) (public domain or MIT); the notices are in the release's `licenses` folder.
+
+Releases up to v1.4.8 were packs of third-party files. Their components keep their own licenses; those releases and the old folders remain in the Git history only.

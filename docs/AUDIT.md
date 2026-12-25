@@ -1,8 +1,31 @@
 # Audit and implementation record
 
+Newest first. Each section is dated evidence for the version it names.
+
+## Whole-project audit for 3.0.0: December 2026
+
+Five separate reviews (safety and recovery, detection, speed, window, repository and build) read the 2.2.5 source and ran it against made-up games and, read-only, against a real library of 75 games. Every finding was then checked by a second reader who tried to disprove it. The confirmed ones were fixed with a test that failed before, and each area was reviewed again after the fix by someone who had not written it. The merge of DLSS5-Autopilot 3.0.1 had its own three reviews: recovery, behaviour and window.
+
+| Area | What was wrong, and what it does now |
+| --- | --- |
+| Anti-cheat | Call of Duty (Ricochet) and Marvel Rivals were read as clean, because their protection leaves no file with a telling name. Programs and drivers are now known as well as names. A mod file called "Ricochet" no longer blocks Skyrim. A folder that cannot be read counts as unknown, never as clean. Installing into such a game needs an answer in the window or `--allow-anticheat`. |
+| Failed or interrupted work | A failed route change or reinstall could leave half an installation. The earlier one now gets a second name first and is put back whole, offline, whatever failed. An uninstall that stops at a locked file can be followed by an installation without losing the game's own names. |
+| Restoring | **restore original** copied a damaged backup over a good file. Backups are now checked first and kept when they are damaged or in use. |
+| Downloads | A cached file was trusted by its name, and components had no hash to match. GitHub's published SHA256 is now required where there is one, cached files are hashed again, and redirects are limited to the servers the app names. |
+| Programs it starts | Windows' own tools were started by bare name, so a file of that name beside the app would have run. They are started by full path. |
+| Folder links | The DLL updater followed links out of the game folder. It no longer does. |
+| Detection | Launchers, editors and patchers were taken for the game in several well-known titles, and Unity 6, SDL2, Electron and Game Pass games could get the wrong graphics API. |
+| Speed | A library scan read each folder several times, one game after another. Folders are read once, several games at a time. The watcher in the tray no longer reads every process on each pass. The library draws only the covers near the view. |
+| Window | Controls could not be reached with the keyboard, text ran out of dialogs in translated windows, a finished job could leave a "working" button, and much of the text was English in every language. |
+| Build | Python 3.12.10 with OpenSSL 3.0.16 became 3.14.11 with 3.5.10. The package went from 1013 to 102 files, dependencies are installed by hash, and releases are built and attested by the public workflow. |
+
+The driver settings were checked on real hardware: a value written for a test program was read back through NVIDIA's own interface, taken back, and the profile compared with the one before.
+
+## Record up to 2.2.5
+
 Baseline: main `731ff9b` / v1.4.8. Inspected repository source, release checks, supplied local app documentation and current upstream sources. The old release payload is a separate artifact; source inspection does not establish the identity or runtime behavior of every binary in that archive.
 
-## Findings addressed
+### Findings addressed
 
 | Finding | Result |
 | --- | --- |
@@ -19,7 +42,7 @@ Baseline: main `731ff9b` / v1.4.8. Inspected repository source, release checks, 
 | Existing CI checked links and restricted filenames only. | Add actual Windows application/refresher tests and packaged executable checks. |
 | Upstream profile, updater and reporting identity could overwrite another installed app. | Separate AIO profile/cache/log/mutex and repository identity. Automatic upstream community reads/sharing disabled. In-game installer record names stay compatible for recovery. |
 
-## Reuse and comparison
+### Reuse and comparison
 
 - [DLSS 5 Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot): MIT game discovery, eight route families, preview, backup/rollback, runtime log diagnosis, CLI and portable packaging. Reused rather than independently reimplemented. Exact commit and license are in `app/UPSTREAM.md` and `app/UPSTREAM-LICENSE.txt`.
 - [DLSS Swapper](https://github.com/beeradmoore/dlss-swapper): reference for runtime inventory across vendors. Its update manifest is useful evidence; this app preserves exact publisher filenames and independently verified source identities.
@@ -27,7 +50,7 @@ Baseline: main `731ff9b` / v1.4.8. Inspected repository source, release checks, 
 - [DLSS5 Manager](https://github.com/smartLanny/DLSS5-Manager-ZJZ): open manager shell; native neural implementation availability is separate. No private implementation is assumed.
 - NeuralScreen and Visual Enhancer are outside the requested game workflows. Their installed settings and files were not changed.
 
-## Compatibility boundaries
+### Compatibility boundaries
 
 Runtime refresh updates existing compatible Windows x64 DLLs. It cannot upgrade statically linked FSR, invent missing engine integrations, convert an incompatible ABI, or turn a DLL swap into neural rendering. Unsupported filenames and missing dependencies remain explicit gaps.
 
@@ -35,11 +58,11 @@ Neural-rendering installation chooses among native NGX, upstream, OptiScaler, Re
 
 Runtime DLL changes are not inherently anti-cheat safe. Running games and detected anti-cheat installations are held by default; bulk updates exclude them. Existing third-party tools do not share AIO's new write lock: close other mod managers before changing the same game.
 
-## Evidence retained separately
+### Evidence retained separately
 
 `STATE.md` records commands, test/build results, release identity and exact remaining gaps. `docs/RUNTIME-SOURCES.md` records current publisher versions, immutable sources and the NR release-date distinction. No new in-game performance, visual quality or universal compatibility claim is made from fixture tests.
 
-## Whole-project re-audit: October 15, 2026 / v2.0.1
+### Whole-project re-audit: October 15, 2026 / v2.0.1
 
 The second audit started from clean `bd4752e` after v2.0.0 publication. It reviewed the game installer and removal paths, multivendor maintenance, component installers, transport and archives, self-update, discovery and route decisions, CLI/UI state, reports/privacy, settings/profiles, emulator settings, tuning, legacy PowerShell refresher, tests, build configuration and documentation. The original version/source research above remains dated evidence; unchanged publisher archives and signature results were reused. Actual games, installed reference applications and personal settings were not modified by the audit fixtures.
 

@@ -1,4 +1,4 @@
-"""The 2.0 application: the shell, the pages, and the queue workers talk through.
+"""The application: the shell, the pages, and the queue workers talk through.
 
 Every long job runs on a worker thread and answers through `self.q` as
 (kind, payload); `_pump` hands each kind to the method named `_on_<kind>`,
@@ -13,19 +13,22 @@ import tkinter as tk
 import webbrowser
 from pathlib import Path
 
-from .. import community, gpu, library, log, prefs, selfupdate, update
+from .. import community, gpu, i18n, library, log, prefs, selfupdate, systools, update
+from ..i18n import t
 from . import theme as T
 from . import win
 from .ctl_dlss import DlssControl
-from .ctl_game import GameControl
+from .ctl_game import RESULTS_SITE, GameControl
 from .ctl_library import LibraryControl
+from .ctl_pc import PcControl
 from .ctl_watch import WatchControl
 from .dlsspage import DlssPage
 from .gamepage import GamePage
 from .libpage import LibraryPage
+from .pcpage import PcPage
 from .remixpage import RemixPage
 from .vrpage import VrPage
-from .shell import TITLE, Shell
+from .shell import TITLE, LiveText, Shell, again
 
 REPO_URL = f"https://github.com/{update.REPO}"
 
@@ -35,24 +38,49 @@ REPO_URL = f"https://github.com/{update.REPO}"
 # writing, and clearing `busy` there let a second install start beside it.
 JOB_ENDS = frozenset(("installed", "fail", "autopilot", "autofail", "removed", "preview",
                       "components", "diagnosed", "diagfail", "updated_all", "dlssdone",
-                      "updfail", "swap"))
+                      "updfail", "swap", "putback", "sparedone"))
 
 
-class App(LibraryControl, GameControl, WatchControl, DlssControl):
+MACHINE_CLEANED = ("removed: our ReShade Vulkan layer from the all-users "
+                   "list (no Vulkan install left)")
+
+
+def _machine_cleanup() -> bool:
+    """Run as administrator with no Vulkan install left: take off the
+    all-users Vulkan layer an earlier uninstall had no right to remove.
+    True when it did. Never a reason the window does not open."""
+    try:
+        from .. import installer, vulkan
+        installer.forget_lost_layers()
+        if vulkan.cleanup_machine(prefs.vulkan_games_or_none()):
+            log.write(MACHINE_CLEANED)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+class App(LibraryControl, GameControl, WatchControl, DlssControl, PcControl):
     def __init__(self, root: tk.Tk):
         self.root = root
         self.q: queue.Queue = queue.Queue()
         self.busy = False
+        self._pumping = False
+        self._dirty: dict[str, bool] = {}   # page -> a soft redraw is enough
         self.game = None
         self.update_url: str | None = None
         self.update_ready: Path | None = None
         self._crash_shown = False
+        cleaned = _machine_cleanup()
         self._library_init()
         self._game_init()
         self._watch_init()
         self._dlss_init()
+        self._pc_init()
         self.shell = Shell(root)
         self.shell.on_help = self.help_items
+        self.shell.on_palette = self.palette_items
+        self.shell.on_language = self.choose_language
         self.shell.on_watch = self.toggle_watch
         self.shell.watching = (False, "watch off")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -64,7 +92,16 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
         self.shell.add(self.remix_page)
         self.vr_page = VrPage(self.shell, self)
         self.shell.add(self.vr_page)
+        self.shell.add(PcPage(self.shell, self))
         self._open_start()
+        # The person was told "start this tool once as administrator and it
+        # takes it off": say that it did.
+        if cleaned:
+            try:
+                self.shell.status(LiveText(lambda: t("status.layer_cleaned")))
+                self.write(MACHINE_CLEANED, "ok")     # the status line moves on
+            except Exception:
+                pass
         self.watch_refresh()
         root.after(60, self._pump)
         self.check_update()
@@ -74,6 +111,75 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
         root.after(5000, self.dlss_background)
         # the window is up: the build before an update can go on the next start
         root.after(3000, self._settle_update)
+        # what a new NVIDIA driver did to the installed routes, once the
+        # library has its games (the saved one at once, a scan when it ends)
+        self._drivernote_tries = 0
+        root.after(1500, self._driver_note_tick)
+        # 3.0's new parts, named once, after the page has drawn
+        root.after(1200, self._whats_new_start)
+
+    # ------------------------------------------------------------ what's new
+    def _whats_new_start(self, upgraded: bool | None = None) -> None:
+        """The card shows once per palette.WHATS_NEW, to someone who used an
+        earlier version (a remembered window says so). A first start only
+        marks it seen: there is nothing new to someone for whom all of it is.
+
+        `upgraded` is read once, on the first call: a retry while a question
+        is up must not read the window this session has saved since, or a
+        first start turns into an "upgrade"."""
+        from .palette import WHATS_NEW
+        try:
+            if prefs.get("whats_new") == WHATS_NEW:
+                return
+            if upgraded is None:
+                upgraded = prefs.get("window") is not None
+            if upgraded and self.shell.dialog is not None:
+                # a question is up: the card waits for it, and is not marked
+                # seen before anybody saw it
+                self.root.after(1000, lambda: self._whats_new_start(upgraded))
+                return
+            prefs.set_("whats_new", WHATS_NEW)
+        except Exception:
+            log.exception("the What's new card")
+            return
+        if upgraded:
+            self.shell.show_whats_new()
+
+    # ------------------------------------------------------------ driver note
+    DRIVERNOTE_WAIT = 240            # ticks of 500 ms a running scan is waited for
+
+    def _driver_note_tick(self) -> None:
+        """Once per start: wait out a running scan (the names of the games
+        come from the library), then ask drivernote off the Tk thread."""
+        if getattr(self, "scanning", False) and self._drivernote_tries < self.DRIVERNOTE_WAIT:
+            self._drivernote_tries += 1
+            self.root.after(500, self._driver_note_tick)
+            return
+        games = list(getattr(self, "all_games", []) or [])
+
+        def work():
+            from .. import drivernote
+            try:
+                notes = drivernote.check_driver_change(games)
+            except Exception:
+                log.exception("the driver-change notice")
+                notes = []
+            self.q.put(("drivernote", notes))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_drivernote(self, notes) -> None:
+        """The lines stay English (counts, route ids); the frame is translated.
+        They go to the log as well, where they outlive the toast."""
+        notes = [n for n in (notes or []) if isinstance(n, str) and n]
+        if not notes:
+            return
+        for line in notes:
+            self.write(line, "warn")
+        title = t("drivernote.title")
+        self.shell.toast(title, t("drivernote.text"),
+                         actions=[(t("btn.show_it"), lambda: self.root.after(1, lambda: self.shell.info(title, "\n\n".join(notes))), True)],
+                         # deferred: a modal opened inside the press never shows
+                         timeout=30000)
 
     def _settle_update(self) -> None:
         def work():
@@ -106,12 +212,33 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
         sp = self.shell.page
         if sp is None or sp.name != page:
             return
+        if self._pumping:
+            # worker answers come in bunches: one redraw for all of them, and
+            # not while a button is held down on the thing it would replace
+            self._dirty[page] = self._dirty.get(page, True) and soft
+            return
         if soft and hasattr(sp, "refresh"):
             self.shell.set_height(sp.refresh())
         else:
             self.shell.redraw()
 
+    def _flush(self) -> None:
+        """Draw what the worker answers changed."""
+        if not self._dirty or self.shell.kit.held():
+            return
+        dirty, self._dirty = self._dirty, {}
+        for page, soft in dirty.items():
+            self.refresh(page, soft)
+
+    def _job_over(self) -> None:
+        """A job's last message was handled: nothing on screen may still say
+        it is running, whatever the handler drew or did not draw."""
+        name = self.shell.page.name if self.shell.page is not None else ""
+        if name:
+            self.refresh(name, soft=True)
+
     def _pump(self) -> None:
+        self._pumping = True
         try:
             while True:
                 kind, payload = self.q.get_nowait()
@@ -125,11 +252,22 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
                     log.exception(f"handling '{kind}'", e)
                     if kind in JOB_ENDS:
                         self.busy = False
+                        try:
+                            self._idle()
+                        except Exception:
+                            log.exception("ending the job")
                     self.write(f"!! internal error - see the log file ({log.path()})", "err")
                     self.offer_crash_report()
+                if kind in JOB_ENDS and hasattr(self, "_job_over"):
+                    self._job_over()
         except queue.Empty:
             pass
         finally:
+            self._pumping = False
+            try:
+                self._flush()
+            except Exception:
+                log.exception("drawing the page")
             try:
                 if log.crashed():
                     self.offer_crash_report()
@@ -165,20 +303,33 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
         self.remix_page.got_have(payload)
 
     # ------------------------------------------------------------ help / watch
+    def help_rows(self) -> list:
+        """(id, label, command, key hint) for each help row that does something."""
+        return [
+            ("how", t("help.how_it_works"), lambda: webbrowser.open(f"{REPO_URL}#what-it-does-to-a-game"), ""),
+            ("issues", t("help.issues"), lambda: webbrowser.open(community.PAGE_URL), ""),
+            ("compat", t("help.compat_list"), lambda: webbrowser.open(RESULTS_SITE), ""),
+            # the log doctor reads a pasted log in the browser: next to the list it feeds
+            ("doctor", t("help.doctor"), lambda: webbrowser.open(RESULTS_SITE + "doctor/"), ""),
+            ("report", t("help.report_bug"), lambda: self.report_bug("bug"), ""),
+            ("suggest", t("help.suggest"), self.suggest, ""),
+            ("log", t("help.open_log"), self.shell.open_log_file, ""),
+            ("debug", t("help.debug_on") if log.debug_enabled() else t("help.debug_off"), self.toggle_debug, ""),
+            ("fetch", t("help.fetch_on") if prefs.get("auto_update", True) else t("help.fetch_off"), self.toggle_fetch, ""),
+            ("keys", t("help.shortcuts"), self.shortcuts, ""),
+            ("palette", t("help.palette"), self.shell.open_palette, "ctrl+k"),
+            ("whatsnew", t("help.whats_new"), self.shell.show_whats_new, ""),
+            ("lang", self.language_row(), self.choose_language, ""),
+        ]
+
     def help_items(self) -> list:
         try:
             name, sm = gpu.detect()
-            card = f"{name}  \u00b7  driver {gpu.driver_version() or '?'}"
+            card = t("help.card", card=name, driver=gpu.driver_version() or "?")
         except Exception:
-            card = "graphics card not read"
-        return [
-            ("how it works", lambda: webbrowser.open(f"{REPO_URL}#two-workflows-one-application")),
-            ("issues and reports", lambda: webbrowser.open(community.PAGE_URL)),
-            ("report a bug", lambda: self.report_bug("bug")),
-            ("suggest a feature", self.suggest),
-            ("open the log file", self.shell.open_log_file),
-            ("debug logging: " + ("on" if log.debug_enabled() else "off"), self.toggle_debug),
-            ("keyboard shortcuts", self.shortcuts),
+            card = t("help.card_unread")
+        from .kit import Kit
+        return [(Kit.keyed(label, key), cmd) for _id, label, cmd, key in self.help_rows()] + [
             None,
             (f"v{update.VERSION}  \u00b7  {card}", lambda: None, False),
         ]
@@ -187,23 +338,105 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
         """Keep diagnostic detail in this application's own preferences."""
         prefs.set_("debug_log", not bool(prefs.get("debug_log", False)))
         log.write("debug logging " + ("enabled" if log.debug_enabled() else "disabled"))
+        self.shell.status(t("status.debug_on") if log.debug_enabled() else t("status.debug_off"))
+
+    def toggle_fetch(self) -> None:
+        """Whether a newer release is downloaded before "update now" is pressed."""
+        on = not prefs.get("auto_update", True)
+        prefs.set_("auto_update", on)
+        self.shell.status(t("status.fetch_on") if on else t("status.fetch_off"))
+
+    # ------------------------------------------------------------ Ctrl+K
+    PAGE_ROWS = (("library", "game", "nav.games", "ctrl+h"), ("dlss", "chip", "nav.dlss", ""),
+                 ("remix", "remix", "nav.remix", ""), ("vr", "headset", "nav.vr", ""),
+                 ("pc", "pc", "nav.pc", ""))
+
+    def palette_items(self) -> list:
+        """The palette's rows: what the game on screen can do, the pages, the
+        games by name (once something is typed), then help."""
+        from .palette import Item, game_rows
+        sh = self.shell
+        out = []
+        g = self.game if sh.page is not None and sh.page.name == "game" else None
+        if g is not None:
+            out += game_rows(self, g)
+        hidden = sh.rail_hidden()
+        for page, glyph, key, hint in self.PAGE_ROWS:
+            if page in hidden or page not in sh.pages:
+                continue
+            go = sh.home if page == "library" else (lambda page=page: sh.show(page))
+            # the DLSS files page is looked for by the names of what is on it
+            out.append(Item(glyph, t(key), hint or t("palette.page"), go,
+                            also="dlss fsr xess" if page == "dlss" else ""))
+        for game in list(getattr(self, "all_games", []) or []):
+            out.append(Item("game", self.shown_name(game), t("palette.game"),
+                            lambda game=game: self.open_game(game), True, str(game.name)))
+        for rid, label, cmd, _key in self.help_rows():
+            if rid != "palette":
+                out.append(Item("help", label, t("nav.help"), cmd))
+        return out
+
+    # the key names stay as printed on the keyboard; what they do is translated
+    SHORTCUT_KEYS = (("keys.arrow_keys", "keys.arrows"), ("enter", "keys.enter"), ("esc", "keys.esc"),
+                     ("backspace", "keys.backspace"), ("ctrl+f", "keys.ctrl_f"),
+                     ("shift+f10", "keys.shift_f10"), ("ctrl+h", "keys.ctrl_h"), ("ctrl+k", "keys.ctrl_k"))
 
     def shortcuts(self) -> None:
-        self.shell.info("keyboard", "arrows      move through the games\n"
-                                    "enter       open the game\n"
-                                    "esc         close what is open, then go back\n"
-                                    "backspace   go back\n"
-                                    "ctrl+f      search (or just start typing)\n"
-                                    "shift+f10   a game's menu (or the menu key)\n"
-                                    "ctrl+h      games")
+        self.shell.info(t("keys.title"), [(t(k) if k == "keys.arrow_keys" else k, t(key))
+                                          for k, key in self.SHORTCUT_KEYS])
+
+    # ------------------------------------------------------------ language
+    @staticmethod
+    def language_row() -> str:
+        """The help menu's language row: the setting's name, then the
+        language picked in its own name ("auto ..." when following Windows)."""
+        names = dict(i18n.choices())
+        s = i18n.setting()
+        return f"{t('set.language')}: {names.get(s, s)}"
+
+    def choose_language(self) -> None:
+        """auto first, then each language in its own name; the one picked
+        carries a dot. A pick switches the window at once."""
+        self.shell.kit.close_all()
+        s = i18n.setting()
+        items = [(("\u2022 " if code == s else "  ") + label, lambda code=code: self.set_language(code))
+                 for code, label in i18n.choices()]
+        self.shell.rail_menu(items, "nav_help", T.px(300), max_rows=len(items))
+
+    def set_language(self, code: str) -> None:
+        """Store the pick ("auto" = follow Windows) and redraw every word
+        on screen. What cannot redraw - the tray icon's tooltip, set when
+        the icon was made - says so with a toast."""
+        before = i18n.current()
+        now = i18n.set_lang(code)
+        log.write(f"window language: {code} ({now})")
+        if now == before:
+            return
+        App.relabel(self)
+        if getattr(self, "tray", None) is not None:
+            self.shell.toast(t("set.language"), t("set.language.restart"))
+
+    def relabel(self) -> None:
+        """Every piece that holds words drawn earlier, drawn again."""
+        sh = self.shell
+        for page in sh.pages.values():
+            forget = getattr(page, "forget_cache", None)
+            if callable(forget):
+                try:
+                    forget()
+                except Exception:
+                    log.exception("relabel: " + str(getattr(page, "name", page)))
+        self.scan_failed = again(self.scan_failed)
+        self.dlss_results = {folder: (ok, again(text)) for folder, (ok, text) in self.dlss_results.items()}
+        sh.relabel()
+        sh.redraw()
 
     def report_bug(self, kind: str = "bug") -> None:
         """Opening the prefilled URL sends details to GitHub; submission publishes it.
 
         Works with no game picked - the 1.9 window read the picked game's
         install folder outside any guard and raised from the help menu."""
-        from urllib.parse import quote
-        from .. import diagnose, installer, reportprivacy, reportui
+        from .. import diagnose, installer, reportout, reportprivacy, reportui
         try:
             name, sm = gpu.detect()
         except Exception:
@@ -217,7 +450,7 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
             answers = reportui.ask(self.root, getattr(g, "name", "") or "")
         except Exception as error:
             log.exception("opening the report review form", error)
-            self.shell.error("report a bug", "The report form could not open. No browser was opened.")
+            self.shell.error(t("help.report_bug"), t("report.form_failed"))
             return
         if answers is None:
             return
@@ -245,18 +478,63 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
             crash=self._last_crash if g is not None else None)
         App._reprint_answered(self, g, route, answers)
         try:
-            url = f"{REPO_URL}/issues/new?title={quote(title)}&body={quote(body)}"
-            if len(url) > 7800:
-                self.root.clipboard_clear()
-                self.root.clipboard_append(body)
-                url = (f"{REPO_URL}/issues/new?title={quote(title)}&body="
-                       + quote("(the details are on your clipboard - paste them here)"))
-            webbrowser.open(url)
+            url, cut = diagnose.issue_url(REPO_URL, title, body)
         except Exception:
+            url, cut = f"{REPO_URL}/issues/new", True
+        done = reportout.deliver(body, url, cut, lambda s: App._to_clipboard(self, s), webbrowser.open,
+                                 g.name if g is not None else "",
+                                 link=lambda ok: diagnose.issue_url(REPO_URL, title, body, pasted=ok))
+        App._report_banner(self, LiveText(lambda: App._delivered(done)), body, install_dir, g.name if g is not None else "")
+
+    def _to_clipboard(self, text: str) -> bool:
+        """Put the text on the clipboard and read it back: "it is on your
+        clipboard" is only said when it is."""
+        try:
             self.root.clipboard_clear()
-            self.root.clipboard_append(body)
-            self.shell.info("report a bug", "The details are on the clipboard - paste them into a new issue on "
-                                            "GitHub.")
+            self.root.clipboard_append(text)
+            # no update(): it ran every pending event inside the report
+            # handler; Tk reads its own selection back without it
+            got = self.root.clipboard_get()
+        except Exception:
+            return False
+        return got.replace("\r\n", "\n") == text.replace("\r\n", "\n")
+
+    @staticmethod
+    def _delivered(done) -> str:
+        """What became of the report: reportout.line_for() in the window's language."""
+        if done.opened:
+            return t("report.sent_part") if done.cut and done.clip_ok else t("report.sent_cut") if done.cut \
+                else t("report.sent")
+        return t("report.no_browser") if done.clip_ok else t("report.no_browser_clip")
+
+    def _report_banner(self, text: str, body: str, install_dir, name: str, extra=()) -> None:
+        """What happened to the report, in one line, with the two things that
+        can still be done: copy it again, or save it with its logs as a zip."""
+        from .. import reportout
+
+        def copy() -> None:
+            self.shell.status(t("status.report_clipboard") if App._to_clipboard(self, body)
+                              else t("status.report_no_clipboard"))
+
+        def zipit() -> None:
+            p = reportout.save_zip(body, install_dir, name)
+            if p is None:
+                self.shell.status(t("status.zip_failed"))
+                return
+            App._report_banner(self, LiveText(lambda: t("status.zip_saved", file=p.name)), body, install_dir, name,
+                               extra=[(LiveText(lambda: t("btn.show_it")), lambda: App._show_file(p), True)])
+
+        actions = list(extra) + [(LiveText(lambda: t("btn.copy_report")), copy, False),
+                                 (LiveText(lambda: t("btn.save_zip")), zipit, False)]
+        self.shell.banner("report", text, actions=actions, colour=T.AMBER)
+
+    @staticmethod
+    def _show_file(p) -> None:
+        import subprocess
+        try:
+            subprocess.Popen([systools.system_tool("explorer"), "/select,", str(p)])
+        except OSError:
+            pass
 
     def _reprint_answered(self, g, route: str, answers) -> None:
         """What the report now says, on the screen and the card as well.
@@ -279,7 +557,9 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
                                           getattr(g, "folder", None))
             new = diagnose.answered(copy.deepcopy(rep), str(answers.get("started") or ""),
                                     presence, str(getattr(g, "kind", "") or "game"),
-                                    diagnose.event_line(getattr(self, "_last_crash", None)))
+                                    diagnose.event_line(getattr(self, "_last_crash", None)),
+                                    diagnose.refused_reason(d),
+                                    diagnose.anticheat_named(d, getattr(g, "folder", None)))
         except Exception:
             return
         if new.verdict == shown.verdict:
@@ -324,8 +604,8 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
         if self._crash_shown:
             return
         self._crash_shown = True
-        self.shell.banner("crash", "something went wrong - the details are in the log file",
-                          actions=[("report it", lambda: self.report_bug("crash"), True)],
+        self.shell.banner("crash", LiveText(lambda: t("crash.banner")),
+                          actions=[(LiveText(lambda: t("btn.report_it")), lambda: self.report_bug("crash"), True)],
                           colour=T.WARN)
 
     # ------------------------------------------------------------ update
@@ -350,15 +630,15 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
         latest, url = payload
         self.update_url = url
         downloading = selfupdate.running_exe() and prefs.get("auto_update", True)
-        self.shell.banner("update", f"version {latest} is out (you are on {update.VERSION})"
-                          + (" - downloading..." if downloading else ""),
-                          actions=[("update now", self.do_update, True)])
+        self.shell.banner("update", LiveText(lambda: t("banner.update_out", latest=latest, current=update.VERSION)
+                                         + (t("banner.downloading_tail") if downloading else "")),
+                          actions=[(LiveText(lambda: t("btn.update_now")), self.do_update, True)])
 
     def _on_update_ready(self, payload) -> None:
         latest, exe = payload
         self.update_ready = exe
-        self.shell.banner("update", f"version {latest} downloaded and verified",
-                          actions=[("restart into it", self.do_update, True)])
+        self.shell.banner("update", LiveText(lambda: t("banner.update_ready", latest=latest)),
+                          actions=[(LiveText(lambda: t("btn.restart_into")), self.do_update, True)])
 
     def do_update(self) -> None:
         if self.busy:
@@ -367,54 +647,54 @@ class App(LibraryControl, GameControl, WatchControl, DlssControl):
             self.update_ready = None
         if self.update_ready is not None:
             self.busy = True
-            self.shell.banner("update", "restarting into the new build...")
+            self.shell.banner("update", LiveText(lambda: t("busy.restarting")))
             self.root.update()
             self._restart_into(self.update_ready)
             return
         if selfupdate.running_exe() is None:
             webbrowser.open(self.update_url or update.RELEASES_PAGE)
             return
-        if not self.shell.ask("update and restart?",
-                              "The new version is downloaded and the tool restarts into it. "
-                              "The current build is kept beside it as .old.exe for the new one's first run, so you "
-                              "can go back; it is removed when the new version starts a second time.",
-                              "update", "not now"):
+        if not self.shell.ask(t("ask.update_restart.title"), t("ask.update_restart.body"),
+                              t("btn.update"), t("btn.not_now")):
             return
         if self.busy:
             return
         self.busy = True
-        self.shell.banner("update", "downloading the update...")
+        self.shell.banner("update", LiveText(lambda: t("busy.downloading_update")))
 
         def work():
             try:
-                exe = selfupdate.fetch(progress=lambda d, t: self.q.put(
-                    ("scan", f"update - {d / 1048576:.1f} MB")))
+                exe = selfupdate.fetch(progress=lambda done, _total: self.q.put(
+                    ("scan", t("busy.update_mb", mb=f"{done / 1048576:.1f}"))))
                 self.q.put(("swap", exe))
             except Exception as e:
                 self.q.put(("updfail", str(e)))
         threading.Thread(target=work, daemon=True).start()
 
     def _on_swap(self, exe) -> None:
-        self.shell.banner("update", "restarting into the new build...")
+        self.shell.banner("update", LiveText(lambda: t("busy.restarting")))
         self.root.update()
         self._restart_into(exe)
 
     def _restart_into(self, exe) -> None:
+        # The restart ends the process without the close handler, so the
+        # window's place is written down here (#641).
+        try:
+            self.shell.remember_window()
+        except Exception:
+            pass
         try:
             selfupdate.apply_and_restart(exe)
         except (selfupdate.UpdateError, OSError) as e:
             log.write(f"update not applied: {e}", "warn")
-            self.busy = False
             self.update_ready = None
-            self.shell.busy("")
-            self.shell.banner("update", f"update failed: {e}",
-                              actions=[("try again", self.do_update, True)], colour=T.WARN)
+            self._on_updfail(str(e))
 
     def _on_updfail(self, text: str) -> None:
         self.busy = False
         self.shell.busy("")
-        self.shell.banner("update", f"update failed: {text}",
-                          actions=[("try again", self.do_update, True)], colour=T.WARN)
+        self.shell.banner("update", LiveText(lambda: t("status.update_failed", error=text)),
+                          actions=[(LiveText(lambda: t("btn.try_again")), self.do_update, True)], colour=T.WARN)
 
 
 MUTEX_NAME = "Local\\DLSS5AIOWindow"

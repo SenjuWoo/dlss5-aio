@@ -14,7 +14,7 @@ import os
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core import dlss, games, installer, library, log, net, pe, prefs, watch
+from core import dlss, foldertree, games, installer, library, log, net, pe, prefs, watch
 # Installs here run for real and this machine may have two GPUs: Windows'
 # graphics preference goes to a dict, never the machine's own HKCU.
 from core import gpupref as _gpupref  # noqa: E402
@@ -120,7 +120,7 @@ class ScanTests(unittest.TestCase):
         messages = []
         with ExitStack() as stack:
             for name in ("steam", "epic", "gog", "ea", "ubisoft", "battlenet",
-                         "rockstar", "amazon", "itch", "heroic", "xbox", "folders",
+                         "rockstar", "riot", "amazon", "itch", "heroic", "xbox", "folders",
                          "emulators"):
                 stack.enter_context(patch.object(
                     games, f"scan_{name}", return_value=found if name == "steam" else []))
@@ -155,30 +155,28 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(found, [str(runtime.relative_to(self.root))])
 
     def test_runtime_walk_stops_without_matches(self):
-        visited = []
-
-        def wide_tree(_folder):
-            for i in range(100):
-                visited.append(i)
-                yield str(self.root / str(i)), [], []
-
-        with patch("os.walk", side_effect=wide_tree), patch.object(dlss, "_WALK_DIRS", 3):
+        for i in range(100):
+            (self.root / str(i)).mkdir()
+        with patch.object(foldertree, "listing", side_effect=foldertree.listing) as read, \
+                patch.object(dlss, "_WALK_DIRS", 3):
             self.assertEqual(dlss.find_dlss_files(self.root), [])
-        self.assertEqual(len(visited), 4)
+        self.assertEqual(read.call_count, 3)
         self.assertIn("search budget reached", self.logs.call_args.args[0])
 
+    def runtime_tree(self):
+        (self.root / "bin").mkdir()
+        (self.root / "nvngx_dlss.dll").touch()
+        (self.root / "bin/nvngx_dlssg.dll").touch()
+
     def test_runtime_deadline_applies_even_when_install_folder_is_skipped(self):
-        tree = [(str(self.root), ["bin"], []),
-                (str(self.root / "bin"), [], ["nvngx_dlss.dll"])]
-        with patch("os.walk", return_value=iter(tree)), \
-                patch.object(dlss.time, "monotonic", side_effect=[0, 0, 10]):
+        self.runtime_tree()
+        with patch.object(dlss, "_WALK_SECONDS", -1):
             self.assertEqual(dlss.find_dlss_files(self.root, skip_dir=self.root), [])
         self.assertIn("search budget reached", self.logs.call_args.args[0])
 
     def test_runtime_budget_keeps_evidence_already_found(self):
-        tree = [(str(self.root), [], ["nvngx_dlss.dll"]),
-                (str(self.root / "bin"), [], ["nvngx_dlssg.dll"])]
-        with patch("os.walk", return_value=iter(tree)), patch.object(dlss, "_WALK_DIRS", 1):
+        self.runtime_tree()
+        with patch.object(dlss, "_WALK_DIRS", 1):
             self.assertEqual(dlss.find_dlss_files(self.root), ["nvngx_dlss.dll"])
 
     def test_runtime_walk_resolves_roots_only(self):
@@ -269,7 +267,7 @@ class ScanTests(unittest.TestCase):
         self.assertFalse(app.busy)
         self.assertEqual(card["kind"], "ready")
         self.assertNotIn(card["status"], ("reading...", "unreadable", "unsupported"))
-        app.shell.status.assert_called_with("scan complete: 1 games")
+        app.shell.status.assert_called_with("scan complete: 1 game")
         app.shell.busy.assert_called_with("")
 
     def test_unreadable_games_do_not_trigger_another_folder_search(self):
@@ -436,17 +434,25 @@ class ProtectedXboxTests(unittest.TestCase):
         self.assertEqual(cached[0].api, g.api_detected)
         self.assertFalse(installer.check_supported(cached[0])[0])
 
-    def test_non_xbox_permission_error_stays_fatal_despite_overrides(self):
+    def test_protected_exe_outside_a_store_folder_asks_for_the_choice(self):
+        # #897: a Game Pass library on another drive is not under XboxGames;
+        # the exe was refused as "Cannot read ... Errno 13" and the person had
+        # no way to say 64-bit. Same choice as the Xbox case, no Xbox wording.
         plain = self.root / "Plain"
         plain.mkdir()
         self.exe = self.exe.rename(plain / "Game.exe")
         self.protect()
+        g = games.manual(plain)
+        self.assertFalse(g.error)
+        self.assertEqual(g.exe_warning, games.EXE_PROTECTED_HINT)
+        self.assertNotIn("Xbox", g.exe_warning)
+        self.assertFalse(installer.check_supported(g)[0])
         games.set_bitness_override(plain, 64)
         games.set_api_override(plain, "DX12")
         g = games.manual(plain)
-        self.assertTrue(g.error)
-        self.assertFalse(g.exe_warning)
-        self.assertFalse(installer.check_supported(g)[0])
+        self.assertFalse(g.error)
+        self.assertEqual((g.bitness, g.api), (64, "DX12"))
+        self.assertTrue(installer.check_supported(g)[0])
 
     def test_corrupt_readable_xbox_exe_stays_fatal(self):
         self.exe.write_bytes(b"not a PE")
@@ -486,6 +492,9 @@ class ProtectedXboxTests(unittest.TestCase):
         install = self.stack.enter_context(patch.object(
             installer, "install", side_effect=installer.InstallError("the test stops here")))
 
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools"))
+        import ui_shots
+        ui_shots._off_the_desktop()         # the person at this PC keeps the keyboard
         root = tk.Tk()
         self.addCleanup(root.destroy)
         failures = []
@@ -496,7 +505,7 @@ class ProtectedXboxTests(unittest.TestCase):
             pass
         app = uiapp.App(root)
         root.state("normal")
-        root.geometry("1400x900+10+10")
+        root.geometry(f"1400x900+{ui_shots.OFF}+0")
         shell, c, k = app.shell, app.shell.content, app.shell.kit
 
         def pump(seconds=0.25):

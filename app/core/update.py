@@ -13,9 +13,9 @@ from __future__ import annotations
 import re
 import time
 
-from . import net, prefs
+from . import prefs
 
-VERSION = "2.2.5"
+VERSION = "3.0.0"
 
 REPO = "SenjuWoo/dlss5-aio"
 API = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -51,6 +51,9 @@ def check(force: bool = False) -> tuple[bool, str, str]:
         pass
 
     try:
+        from . import net       # net imports sources, which names this version to the servers
+        if net.offline():
+            return False, VERSION, RELEASES_PAGE
         rel = net.json_get(API)
         tag = rel.get("tag_name") or ""
         latest = tag.lstrip("vV")

@@ -12,18 +12,14 @@ would bind the value and stop seeing the patch.
 Part of core/diagnose; see __init__.py.
 """
 from __future__ import annotations
-import itertools
-import json
 import os
 import re
-import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 
 
 __all__ = [
-    "BAD", "BRIDGE_LOG", "FEED_LOG", "FEED_SHADERS", "Finding",
+    "UPLIFT_ADDON_NAME", "BAD", "BRIDGE_LOG", "FEED_LOG", "FEED_SHADERS", "Finding",
     "_BRIDGE_ATTACHED", "_BRIDGE_CALLED", "_BRIDGE_CREATE_FAILED", "_BRIDGE_CRASH",
     "_BRIDGE_FAILED", "_BRIDGE_FAULTED",
     "_BRIDGE_FRAME",
@@ -41,7 +37,7 @@ __all__ = [
     "_OUR_MARKS", "_RAN_CONTAINERS", "_RAN_ENTRIES", "_RAN_LOOK",
     "_RAN_MARGIN", "_RAN_NOT_A_NAME", "_RAN_NOT_EVIDENCE", "_RAN_PARENTS",
     "_RAN_PER_DIR", "_RAN_SECONDS", "_RAN_SKIP", "_RAN_SKIP_PART", "_RAN_SKIP_SUFFIX",
-    "_RESHADE_ALSO", "_RESHADE_FIRM", "_RESHADE_GOT_GOING", "_RESHADE_KEEP",
+    "_RESHADE_ALSO", "_RESHADE_DECIDES", "_RESHADE_FIRM", "_RESHADE_GOT_GOING", "_RESHADE_KEEP",
     "_RESHADE_SESSION", "_RESHADE_STARTED", "_SCAN_NOISE", "_STANDALONE_NO_RUNTIME",
     "_STANDALONE_SESSION", "_layer_state", "_user_data_roots"
 ]
@@ -132,6 +128,10 @@ NATIVE_ADDON_NAME = "DLSS 5 Neural Rendering"
 
 
 STANDALONE_ADDON_NAME = "Standalone DLSS-NR + SR"
+
+
+# What GITC-Uplift registers as, and the prefix of its own ReShade.log lines.
+UPLIFT_ADDON_NAME = "GITC Uplift"
 
 
 STANDALONE_PANEL = "'Standalone DLSS-NR + SR' add-on tab"
@@ -234,11 +234,14 @@ _FEED_GOT_RUNTIME = re.compile(
     r"|feature ready|session ready|frame \d+", re.I)
 
 
-_OURS_IN_STACK = ("dlss5-feed.addon64", "dlss5-feed.addon32",
+_OURS_IN_STACK = ("dlss5-feed.addon64", "dlss5-feed.addon32", "dlss5-feed-helper.addon64",
                   "dlss5-feed-host64.exe", "dlss5-feed-host32.exe",
                   "renodx-dlss5.addon64", "renodx-dlss.addon64",
                   "dlss5-bridge.addon64", "dlss5-dx11-bridge.addon64",
-                  "nvngx.dll.addon64", "standalone-dlssnr.addon64")
+                  "nvngx.dll.addon64", "standalone-dlssnr.addon64",
+                  "gitc-uplift.addon64", "gitc-uplift.addon32",
+                  "gitc-uplift-helper64.exe",
+                  "dlssnr_amd.addon64", "dlssnr_amd.addon32", "dlssnr-amd.asi")
 
 
 _NGX_IN_STACK = ("nvngx_dlssnr.dll", "_nvngx.dll", "nvngx.dll",
@@ -278,8 +281,10 @@ def _install_modules() -> frozenset:
     stack = ["installer"]
     while stack:
         n = stack.pop()
-        # "ui" is the 2.0 window's package (core/ui); "gui" the old module
-        if n in seen or n in ("diagnose", "gui", "ui", "log", "prefs"):
+        # "ui" is the 2.0 window's package (core/ui); "gui" the old module.
+        # selfupdate is reached through child for one clean environment; its
+        # own frames are the update check, never an install (3.0).
+        if n in seen or n in ("diagnose", "gui", "ui", "log", "prefs", "selfupdate"):
             continue
         try:
             mod = importlib.import_module(f"{pkg}.{n}")
@@ -453,7 +458,14 @@ def _user_data_roots() -> list[Path]:
 
 
 _RESHADE_KEEP = ("WARN", "ERROR", "Registered add-on", "CreateSwapChain",
-                 "Direct3DCreate9", "Exiting", "EvaluateFeature")
+                 "Direct3DCreate9", "Exiting", "EvaluateFeature",
+                 # GITC-Uplift's INFO lines its reader decides on (2.0.0
+                 # writes "registered (build N, ReShade API ...)", #1001)
+                 "registered (ReShade API", "registered (build ", "NR ran on the game's frame",
+                 "NR running: ", "NR diagnostic: enabled ", "soon after NR ran", "while NR ran",
+                 # and its switch: 2.0.0+ turns NR off at start without
+                 # [Uplift] StartEnabled=1, and says so
+                 "NR starts disabled: ", "Enabled set to ", "Hotkey: NR ")
 
 
 _RESHADE_GOT_GOING = ("registered add-on", "redirecting", "initialized runtime",
@@ -468,6 +480,12 @@ _RESHADE_FIRM = ("EvaluateFeature",)
 
 
 _RESHADE_ALSO = ("Registered add-on",)
+
+
+# The two lines that tell a Direct3D 9 device from a DXGI swap chain.
+_RESHADE_DECIDES = ("Direct3DCreate9", "CreateSwapChain",
+                    "registered (ReShade API", "registered (build ", "NR ran on the game's frame",
+                    "NR running: ", "NR diagnostic: enabled ")
 
 
 _HOOK_ADDRESSES = re.compile(r" with 0x[0-9A-Fa-f]+ => 0x[0-9A-Fa-f]+")

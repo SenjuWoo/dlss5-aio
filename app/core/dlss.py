@@ -38,8 +38,8 @@ directly and keeps its own Quality/Balanced/Performance modes.
 
     FEEDER   DLSS5-Feeder builds a synthetic DLAA contract out of ReShade's
              depth buffer and shader-estimated motion vectors. Works without
-             any DLSS in the game, on D3D11/D3D12/Vulkan/OpenGL, and is the
-             only way in for 32-bit games (through its host64 helper).
+             any DLSS in the game, on D3D11/D3D12/Vulkan/OpenGL, and reaches
+             32-bit games through its host64 helper (GITC-Uplift has one too).
 
     STANDALONE kibblerz's standalone-dlssnr add-on (DLSS5-Reshade-AIO). Its
              own feed and its own private NGX session - no feeder, no renodx
@@ -48,6 +48,24 @@ directly and keeps its own Quality/Balanced/Performance modes.
              game renders below it, frame generation on top, and shows the
              result in a topmost window of its own. Works with or without
              DLSS in the game. Experimental: the window trick is fragile.
+
+    UPLIFT   ghostinthecamera's GITC-Uplift: one ReShade add-on for
+             Direct3D 9-12, Vulkan and OpenGL, 32- and 64-bit (a 64-bit
+             helper runs the network for 32-bit games). Works on the
+             finished frame, or inside the game's own DLSS where there
+             is one. Its runtime goes in a GITC-Uplift folder, never
+             beside the executable. Offered, never picked by auto.
+
+    FOVEATED ClarkCheekyKent's CheekyFoveatedDLSS (GPL-3.0): the game's own
+             DLSS SR at full cost in the centre only, and DLSS-NR (its own,
+             on our nvngx_dlssnr.dll) in the same place. Its own loader, no
+             ReShade. Only a game that already uses DLSS SR (VR games with
+             DLSS the same way). Offered, never picked by auto.
+
+    AMD      a Radeon card: TheAutomatic's DLSSNR-AMD runs the network
+             itself through Vulkan, no NVIDIA runtime. On a PC whose only
+             card is a Radeon it is the one route offered (core/amdnr.py);
+             on an NVIDIA card it is never offered.
 
     REMIX    the game already has an RTX Remix mod. Remix replaces d3d9.dll
              and path traces the frame in its own runtime (a `.trex` folder),
@@ -60,21 +78,29 @@ private D3D11 relay device; nothing else hooks D3D10.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
-import time
 
-from . import log, remix
+from . import anticheat, foldertree, gpu, log, remix
 
 NATIVE, BRIDGE, FEEDER, OPTI, RENODX = "native", "bridge", "feeder", "optiscaler", "renodx"
 UPSTREAM = "upstream"
 STANDALONE = "standalone"
 REMIX = "remix"
+UPLIFT = "uplift"
+AMD = "amd"
+FOVEATED = "foveated"
 ALL_ROUTES = (RENODX, NATIVE, UPSTREAM, OPTI, BRIDGE, FEEDER, STANDALONE,
-              REMIX)
+              REMIX, UPLIFT, AMD, FOVEATED)
+# Offered, never chosen for the person: not by auto, not by the shared
+# results' steer, not as the autopilot's next try.
+NEVER_AUTO = (UPLIFT, FOVEATED)
 
 # Streamline's base and Reflex plugins can ship without DLSS Super Resolution.
 STREAMLINE = ("sl.dlss.dll",)
+# Any of these beside a runtime says the folder is a game's Streamline folder.
+SL_PLUGINS = ("sl.interposer.dll", "sl.dlss.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll")
 # A game's own runtime, or one renamed by a user to disable it.
 OWN_RUNTIME = ("nvngx_dlss.dlsss", "nvngx_dlss.dll.bak", "_nvngx.dll")
 
@@ -94,13 +120,15 @@ _SKIP_DIRS = {"content", "paks", "saved", "logs", "movies", "sounds", "music",
 # cannot be under it: NBA 2K27 keeps Streamline in `data\streamline` (#119),
 # and "data" is as generic a folder name as there is. So a skipped folder is
 # still entered when one of its own children is named like a place runtimes
-# live. One scandir per skipped folder, against a walk that would otherwise
+# live. One listing per skipped folder, against a walk that would otherwise
 # miss the game's DLSS entirely.
 _RUNTIME_HOMES = {"streamline", "dlss", "nvidia", "ngx", "nvngx",
                   "binaries", "plugins", "win64", "x64", "bin"}
-_WALK_DEPTH = 9
-_WALK_DIRS = 6000
-_WALK_SECONDS = 6.0
+# Silver Palace starts its game three folders down, and an Unreal plugin's
+# runtimes are nine under that.
+_WALK_DEPTH = 12
+_WALK_DIRS = foldertree.MAX_FOLDERS
+_WALK_SECONDS = foldertree.SECONDS
 
 # A game without DLSS may still ship AMD FSR 2/3 or Intel XeSS. OptiScaler
 # hooks those calls as its input ([Inputs] EnableFsr2Inputs / EnableFsr3Inputs
@@ -121,23 +149,40 @@ UPSCALER_NAMES = {"fsr": "AMD FSR 2/3", "xess": "Intel XeSS"}
 _UPSCALER_SKIP = ("optiscaler", "licenses")
 
 
-# folder -> what the bounded walk found, for this run of the program. The
-# walk is the expensive part of detection and the game's own runtimes do
-# not move while the tool is open, so asking twice is waste. Cleared by
-# forget_walk() after an install writes into the folder.
+# (folder, names) -> what the bounded walk found, for this run of the
+# program. The walk is the expensive part of detection and the game's own
+# runtimes do not move while the tool is open, so asking twice is waste.
+# Cleared by forget_walk() after an install writes into the folder.
 _WALK_CACHE: dict[tuple, list[str]] = {}
+# Folders whose last walk ran out of time, and the walks that did so once.
+_CUT: set[str] = set()
+_TRIED: set[tuple] = set()
 
 
 def forget_walk(folder=None) -> None:
-    """Drop the remembered walk - for one folder, or all of them."""
+    """Drop what is remembered of a folder, or of all of them: its walk, its
+    listings and its anti-cheat."""
+    foldertree.forget(folder)
+    anticheat.forget(folder)
     if folder is None:
         _WALK_CACHE.clear()
+        _TRIED.clear()
+        _CUT.clear()
         return
     key = _walk_key(folder)
-    # list() copies the keys in one step: a scan or preview worker adding a
+    # the lists copy the keys in one step: a scan or preview worker adding a
     # walk while this runs made the comprehension raise mid-iteration
-    for k in [k for k in list(_WALK_CACHE) if k[0] == key]:
+    for k in [k for k in [*list(_WALK_CACHE), *list(_TRIED)] if k[0] == key]:
         _WALK_CACHE.pop(k, None)
+        _TRIED.discard(k)
+    _CUT.discard(key)
+
+
+def cut_short(folder) -> bool:
+    """Did the last walk of this folder end because its time was up? Then "no
+    DLSS here" is not an answer yet: ask again with more `seconds`. The limit
+    on folders does not count, it gives the same answer every time."""
+    return _walk_key(folder) in _CUT
 
 
 def _walk_key(p) -> str:
@@ -153,22 +198,34 @@ def _walk_key(p) -> str:
         return str(p).lower()
 
 
+def _all_names() -> tuple[str, ...]:
+    """Every runtime this program looks for: detection's and the updater's."""
+    from . import runtimecatalog
+    return tuple(dict.fromkeys((*DLSS_FILES, *UPSCALER_FILES, *runtimecatalog.FILE_OF.values())))
+
+
 def walked(folder: Path, skip_dir: Path | None = None,
-           names: tuple[str, ...] = DLSS_FILES, limit: int = 6) -> list[str]:
+           names: tuple[str, ...] = DLSS_FILES, limit: int = 6,
+           extra_skip: tuple[str, ...] = (), seconds: float | None = None) -> list[str]:
     """find_dlss_files, remembered for as long as the program runs.
 
-    `names` is part of the key: the walk stops after six matches, so a
-    six-name search and a one-name search are not the same question and
-    must not share an answer. Asking for one name can find a runtime that
-    the five-name walk spent its budget before reaching. `limit` is part of
-    it for the same reason: 0 asks for every match (the runtimes page), and
-    must not be answered from a walk that stopped at six.
+    One walk notes every runtime anybody asks for, and each question is
+    answered from it the way its own walk would: detection stops after six
+    matches and leaves out the install folder, the runtimes page wants every
+    match (`limit` 0). Names outside of that set get a walk of their own.
+
+    An answer that ran out of time is kept only when a second try did too: a
+    disk that was busy once must not make the game one without DLSS for the
+    rest of the run, and one that is always slow must not cost every click
+    the whole budget. `seconds` walks again with that much time, and what
+    that finds stands.
     """
-    key = (_walk_key(folder), _walk_key(skip_dir) if skip_dir else "",
-           tuple(names)) + ((limit,) if limit != 6 else ())
-    hit = _WALK_CACHE.get(key)
-    if hit is None:
-        hit = find_dlss_files(folder, skip_dir=skip_dir, names=names, limit=limit)
+    every = _all_names()
+    asked = every if set(names) <= set(every) else tuple(names)
+    key = (_walk_key(folder), asked)
+    hits = _WALK_CACHE.get(key) if seconds is None else None
+    if hits is None:
+        hits = find_dlss_files(folder, names=asked, limit=0, seconds=seconds)
         try:
             Path(folder).resolve()
             reachable = True
@@ -177,34 +234,41 @@ def walked(folder: Path, skip_dir: Path | None = None,
             # be resolved - an offline network drive, a sharing violation.
             # Nothing is not an answer worth keeping for the session.
             reachable = False
-        if reachable:
-            _WALK_CACHE[key] = hit
-    return list(hit)          # never the cached list itself
+        if reachable and (seconds is not None or key in _TRIED or not cut_short(folder)):
+            _WALK_CACHE[key] = hits
+        else:
+            _TRIED.add(key)
+    skip = _walk_key(skip_dir).rstrip(os.sep) if skip_dir is not None else None
+    out: list[str] = []
+    last = None
+    for rel in hits:
+        d, name = os.path.split(rel)
+        if limit and len(out) >= limit and d != last:
+            break
+        last = d
+        if (name.lower() in names and os.path.join(key[0], d.lower()).rstrip(os.sep) != skip
+                and not any(part in extra_skip for part in d.lower().split(os.sep))):
+            out.append(rel)
+    return out
 
 
-def _holds_runtime(d: Path) -> bool:
+def _holds_runtime(d) -> bool:
     r"""Does this folder have a child named like a place runtimes live?
 
     The skip list exists so a walk does not crawl a game's whole asset
     tree. It is a size heuristic, and a game that keeps its runtimes under
     one of those names (`data\streamline`, #119) was being read as a game
-    with no DLSS at all. Looking one level in costs a single scandir.
+    with no DLSS at all. Looking one level in costs a single listing.
     """
-    import os as _os
-    try:
-        with _os.scandir(d) as it:
-            for e in it:
-                if e.is_dir() and e.name.lower() in _RUNTIME_HOMES:
-                    return True
-    except OSError:
-        pass
-    return False
+    return any(name.lower() in _RUNTIME_HOMES for name in foldertree.listing(d)[0])
 
 
 def find_dlss_files(folder: Path, skip_dir: Path | None = None,
                     names: tuple[str, ...] = DLSS_FILES,
-                    extra_skip: tuple[str, ...] = (), limit: int = 6) -> list[str]:
-    """Relative paths of the game's own DLSS files anywhere under `folder`.
+                    extra_skip: tuple[str, ...] = (), limit: int = 6,
+                    seconds: float | None = None) -> list[str]:
+    """Relative paths of the game's own DLSS files anywhere under `folder`,
+    those near the top first.
 
     `skip_dir` is the folder this tool installs into: a runtime we put there
     must not count as the game's own (that is what _ours handles there).
@@ -213,8 +277,8 @@ def find_dlss_files(folder: Path, skip_dir: Path | None = None,
     proof a runtime is there. 0 lists them all, still inside the folder and
     time budget - the runtimes page must not lose the seventh DLL of a game
     that keeps each vendor's files in a plugin folder of its own.
+    `seconds` is another time budget, for a second try after cut_short().
     """
-    import os
     out: list[str] = []
     try:
         # Resolve the roots once. Resolving every directory (and skip_dir
@@ -223,25 +287,15 @@ def find_dlss_files(folder: Path, skip_dir: Path | None = None,
         skip_dir = Path(skip_dir).resolve() if skip_dir is not None else None
     except OSError:
         return out
-    base_depth = len(folder.parts)
-    deadline = time.monotonic() + _WALK_SECONDS
     # Skipped folders that were entered only because a runtime-named child
     # is in them: inside one, only those children are followed. Walking all
     # of a big `data` for the sake of its `streamline` cost the budget the
     # rest of the game needed.
     narrow: set[str] = set()
-    for seen, (root, dirs, files) in enumerate(os.walk(folder), 1):
-        # A depth limit and a match limit do not bound trees with thousands
-        # of directories and no runtime DLLs. Check even in the skipped root.
-        if seen > _WALK_DIRS or time.monotonic() >= deadline:
-            log.write(f"stopped looking for runtime DLLs under {folder} "
-                      f"after {seen - 1} folders - search budget reached", "warn")
-            break
-        rp = Path(root)
-        depth = len(rp.parts) - base_depth
-        if depth >= _WALK_DEPTH:
-            dirs[:] = []
-        elif root in narrow:
+    walk = foldertree.Walk(folder, depth=_WALK_DEPTH, folders=_WALK_DIRS,
+                           seconds=_WALK_SECONDS if seconds is None else seconds)
+    for root, dirs, files in walk:
+        if root in narrow:
             dirs[:] = [d for d in dirs if d.lower() in _RUNTIME_HOMES]
         else:
             keep = []
@@ -250,28 +304,31 @@ def find_dlss_files(folder: Path, skip_dir: Path | None = None,
                 if low in extra_skip or d.startswith("."):
                     continue
                 if low in _SKIP_DIRS:
-                    if not _holds_runtime(rp / d):
+                    if not _holds_runtime(os.path.join(root, d)):
                         continue
                     narrow.add(os.path.join(root, d))
                 keep.append(d)
             dirs[:] = keep
-        if rp == skip_dir:
-            continue
-        for f in files:
-            if f.lower() in names:
-                try:
-                    out.append(str((rp / f).relative_to(folder)))
-                except ValueError:
-                    out.append(str(rp / f))
+        hits = [f for f in files if f.lower() in names]
+        if hits and Path(root) != skip_dir:
+            out += [os.path.relpath(os.path.join(root, f), folder) for f in hits]
         if limit and len(out) >= limit:
+            walk.enough()
             break
+    if walk.stopped in (foldertree.TIME, foldertree.FOLDERS):
+        log.write(f"stopped looking for runtime DLLs under {folder} "
+                  f"after {walk.seen} folders - search budget reached", "warn")
+    key = str(folder).lower()           # _walk_key() of a folder resolved above
+    if walk.stopped == foldertree.TIME:
+        _CUT.add(key)
+    else:
+        _CUT.discard(key)
     return out
 
 
 def find_upscaler_files(folder: Path, skip_dir: Path | None = None) -> list[str]:
     """Relative paths of the game's own FSR 2/3 and XeSS runtimes."""
-    return find_dlss_files(folder, skip_dir, names=UPSCALER_FILES,
-                           extra_skip=_UPSCALER_SKIP)
+    return walked(folder, skip_dir, names=UPSCALER_FILES, extra_skip=_UPSCALER_SKIP)
 
 
 def upscaler_kind(evidence: list[str]) -> str:
@@ -326,7 +383,7 @@ class Support:
 # says the nvngx runtimes beside them arrived with that install - whether it
 # was this tool, a half-removed one of ours, or a hand-made setup. No game
 # ever shipped any of these.
-DLSS5_MARKERS = ("dlss5-feed.addon64", "dlss5-feed.addon32", "dlss5-feed.cfg",
+DLSS5_MARKERS = ("dlss5-feed.addon64", "dlss5-feed.addon32", "dlss5-feed-helper.addon64", "dlss5-feed.cfg",
                  "dlss5-bridge.addon64", "dlss5-bridge.cfg",
                  "standalone-dlssnr.addon64", "renodx-dlss5.addon64",
                  "nvngx_dlssnr.dll")
@@ -448,7 +505,9 @@ def _shared_steer(s: Support, api: str, sm: int | None, shared: dict | None,
     if community.reports_for(shared, exe) >= community.MIN_REPORTS:
         return
     klass = community.game_class(api, s.native_dlss, s.upscaler)
-    pick, why = community.class_pick(shared, klass, s.options, s.recommended)
+    pick, why = community.class_pick(shared, klass,
+                                     [o for o in s.options if o not in NEVER_AUTO],
+                                     s.recommended)
     if not pick or not fit(pick, api, s.native_dlss, sm, upscaler=s.upscaler)[0]:
         return
     was = s.recommended
@@ -582,6 +641,19 @@ def fit(route: str, api: str, native_dlss: bool, sm: int | None,
         return True, ("own feed: DLAA at native resolution, DLSS SR below it, "
                       "frame generation; experimental - presents through a "
                       "window of its own")
+    if route == UPLIFT:
+        return True, ("one add-on, every API, 32- and 64-bit; switched on "
+                      "in its own tab in ReShade")
+    if route == FOVEATED:
+        if not native_dlss:
+            return False, "the game must already use DLSS (SR)"
+        return True, ("full DLSS in the centre of the frame, cheaper at the "
+                      "edges; its own menu on F8")
+    if route == AMD:
+        if str(api or "").upper() not in ("DX10", "DX11", "DX12", "VULKAN"):
+            return False, "DLSSNR-AMD runs on DirectX 10/11/12 and Vulkan games"
+        return True, ("the network on Radeon through Vulkan - RDNA4, or RDNA3 "
+                      "and RDNA3.5 as experimental")
     if route == RENODX:
         return True, "unproven - reported not working in many games; try the others first"
     if route == BRIDGE:
@@ -605,6 +677,19 @@ def _detect(install_dir: Path, folder: Path, api: str, bitness: int) -> Support:
     ever the recommendation here.
     """
     s = _detect_routes(install_dir, folder, api, bitness)
+    # GITC-Uplift reaches every API but DirectX 8, in both bitnesses. It
+    # is offered beside the others and never recommended (#946).
+    if uplift_fits(api, bitness) and UPLIFT not in s.options:
+        s.options = list(s.options) + [UPLIFT]
+    # CheekyFoveatedDLSS foveates the game's own DLSS SR: nothing to hook in
+    # a game without it, in VR or not.
+    if foveated_fits(api, bitness, s.native_dlss) and FOVEATED not in s.options:
+        s.options = list(s.options) + [FOVEATED]
+    # A PC whose card is a Radeon: every other route ends in NVIDIA's
+    # runtime, which does not run there, so DLSSNR-AMD is the only route
+    # and the recommendation - or there is none for this game.
+    if gpu.amd_card()[0]:
+        return _for_amd(s, api, bitness)
     trex = remix.find_runtime(install_dir) or remix.find_runtime(folder)
     if trex is None:
         return s
@@ -626,6 +711,29 @@ DLSSD_NAME = "nvngx_dlssd.dll"
 DLSSG_NAME = "nvngx_dlssg.dll"
 
 
+def _for_amd(s: Support, api: str, bitness: int) -> Support:
+    from . import amdnr
+    sub = amdnr.sub_route(api, bitness, s.native_dlss, s.upscaler)
+    s.recommended = AMD
+    s.steered_from = s.shared_from = ""
+    if sub is None:
+        s.options = []
+        s.supported = False
+        s.why_not = amdnr.why_not(api, bitness)
+        s.reason = s.why_not
+        return s
+    s.options = [AMD]
+    s.supported = True
+    s.why_not = ""
+    s.reason = ("This PC's card is a Radeon. DLSSNR-AMD runs DLSS 5's network "
+                "on it through Vulkan"
+                + (", as an OptiScaler plugin on the game's own upscaler "
+                   "(turn DLSS, FSR or XeSS on in the game)" if sub == amdnr.SUB_OPTI
+                   else ", through ReShade with shader motion vectors")
+                + ". Every other route needs NVIDIA's runtime.")
+    return s
+
+
 def _theirs(folder: Path, name: str) -> bool:
     """Did the GAME ship this runtime, rather than this tool writing it?
 
@@ -640,6 +748,105 @@ def _theirs(folder: Path, name: str) -> bool:
     if (folder / (name + installer.BACKUP_SUFFIX)).is_file():
         return True
     return not _ours(folder, name)
+
+
+# ------------------------------------------- DLSS 5 the game ships itself
+# NVIDIA's own DLSS 5 (3D-Guided Neural Rendering) reaches a game through
+# Streamline: its changelog adds the plugin `sl.dlss_nr` (kFeatureDLSS_NR),
+# with the runtime nvngx_dlssnr.dll beside it. Hogwarts Legacy keeps that
+# runtime in Engine\Plugins\Runtime\Nvidia\StreamlineCore\Binaries\
+# ThirdParty\Win64 (GITC-Uplift #14's screenshot) and loads it even with its
+# own switch off: GITC-Uplift and DFC stopped there until the file was moved.
+# AiO Swapper 3.0.17 reads the same two files (its #7).
+# A file name alone is not the renderer: every NR mod, and every route of
+# this tool, puts nvngx_dlssnr.dll beside the exe. So the runtime counts
+# only in a folder that also holds the game's Streamline, and only when no
+# install (ours on our record, anyone's by its marks) explains it. The
+# sl.dlss_nr.dll plugin, which no mod ships, counts on its own.
+NR_PLUGIN = "sl.dlss_nr.dll"
+NR_RUNTIME = "nvngx_dlssnr.dll"
+# Unreal's Streamline plugin folder, looked at directly: the bounded walk
+# stops after six runtime files and may spend them on the DLSS plugin.
+UNREAL_SL_HOME = ("Engine", "Plugins", "Runtime", "Nvidia", "StreamlineCore",
+                  "Binaries", "ThirdParty", "Win64")
+# What a mod leaves in a folder it put nvngx_dlssnr.dll into, record or not.
+_NR_MOD_MARKS = tuple(m for m in DLSS5_MARKERS if m != NR_RUNTIME) + (
+    "reshade.ini", "optiscaler.ini", "nvngx_dlssnr.ini", "dlss5-feed.log")
+BUILT_IN_NR_NOTE = ("This game has DLSS 5 built in - turn it on in the game's "
+                    "graphics settings (Neural Rendering).")
+# NVIDIA lists its in-game DLSS 5 for RTX 50 cards (Hogwarts Legacy
+# announcement); on an RTX 40 card GITC-Uplift's author saw the game never
+# load the runtime at all - there a mod is the way (#14).
+BUILT_IN_NR_OLD_CARD = (" NVIDIA offers it on RTX 50 cards; on this card a "
+                        "mod is the way.")
+BUILT_IN_NR_CONFIRM = ("This game has DLSS 5 built in ({files}). Turn it on in "
+                       "the game's graphics settings instead of a mod? A mod on "
+                       "top gives a second pass when the game's own is on, and "
+                       "some mods stop while the game's runtime is loaded even "
+                       "when it is off. Install the mod anyway?")
+
+
+def _nr_mod_here(d: Path) -> bool:
+    """Does this folder carry the marks of a mod that brings nvngx_dlssnr.dll?"""
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                low = e.name.lower()
+                if low in _NR_MOD_MARKS or low.endswith((".addon", ".addon64", ".addon32")):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _games_nr_runtime(d: Path) -> bool:
+    """Is the nvngx_dlssnr.dll in this Streamline folder the game's own?"""
+    from . import installer
+    if (d / (NR_RUNTIME + installer.BACKUP_SUFFIX)).is_file():
+        return True                       # we replaced the game's copy
+    # Every route of ours writes the runtime and records it, or backs the
+    # game's own up first (above). One that is neither, beside our record,
+    # came from somebody else - another mod as likely as the game - so it
+    # proves nothing.
+    if (d / installer.MANIFEST).is_file():
+        return False
+    return not _nr_mod_here(d)
+
+
+def built_in_nr(install_dir: Path, folder: Path, evidence=None) -> list[str]:
+    """The files that say the GAME ships DLSS 5 itself, or [].
+
+    Paths are relative to `folder` where they are under it. `evidence` is
+    Support.evidence (the walk's DLSS files); None walks - bounded and
+    remembered, the same walk detection makes, so call it off the Tk thread.
+    """
+    install_dir, folder = Path(install_dir), Path(folder)
+    if evidence is None:
+        evidence = walked(folder, skip_dir=install_dir)
+    dirs: list[Path] = []
+    for d in [install_dir, folder, folder.joinpath(*UNREAL_SL_HOME)] + \
+            [folder / Path(str(e)).parent for e in evidence]:
+        if not any(d == x for x in dirs):
+            dirs.append(d)
+    out: list[str] = []
+    for d in dirs:
+        hits = []
+        if (d / NR_PLUGIN).is_file():
+            hits.append(NR_PLUGIN)
+        if (d / NR_RUNTIME).is_file() and (hits or any((d / m).is_file() for m in SL_PLUGINS)) \
+                and _games_nr_runtime(d):
+            hits.append(NR_RUNTIME)
+        for h in hits:
+            try:
+                out.append(str((d / h).relative_to(folder)))
+            except ValueError:
+                out.append(str(d / h))
+    return out
+
+
+def built_in_nr_note(sm: int | None = None) -> str:
+    """The game page's line for a game with DLSS 5 built in."""
+    return BUILT_IN_NR_NOTE + (BUILT_IN_NR_OLD_CARD if sm is not None and sm < 120 else "")
 
 
 def _detect_routes(install_dir: Path, folder: Path, api: str,
@@ -709,17 +916,18 @@ def _detect_routes(install_dir: Path, folder: Path, api: str,
     # --- pick a path ----------------------------------------------------
     if api == "DX10":
         # DXGI-based, so ReShade attaches as dxgi.dll like any D3D11 game.
-        # Only the feeder reaches D3D10, and only from 0.13.1: it creates a
+        # The feeder reaches D3D10 from 0.13.1 (GITC-Uplift too): it creates a
         # private D3D11 relay device inside the game, because a D3D10 device
         # has no shared NT handles, no fences and no UAVs to hand a frame to
         # the helper with. The add-ons hook D3D9/11/12, the bridge D3D11 and
         # Vulkan - none of them will ever see a D3D10 device.
         s.options = [FEEDER]
         s.recommended = FEEDER
-        s.reason = ("Direct3D 10: only the feeder reaches it, from build "
-                    "0.13.1 on (it relays the frame through a private D3D11 "
-                    "device inside the game). Older feeder builds refuse "
-                    "D3D10, so the install checks the build it picked.")
+        s.reason = ("Direct3D 10: the feeder reaches it from build 0.13.1 "
+                    "on (it relays the frame through a private D3D11 device "
+                    "inside the game). Older feeder builds refuse D3D10, so "
+                    "the install checks the build it picked. GITC-Uplift "
+                    "reaches it too, as an add-on of its own.")
         return s
 
     if bitness != 64:
@@ -728,9 +936,12 @@ def _detect_routes(install_dir: Path, folder: Path, api: str,
         # only way in - DX9 games get DXVK in front of it.
         s.options = [FEEDER]
         s.recommended = FEEDER
-        s.reason = ("32-bit games can only use the feeder path: every other "
-                    "add-on is 64-bit and a 32-bit process cannot load it, so "
-                    "the feeder's host64 helper process is the only way in."
+        s.reason = ("32-bit games: most DLSS 5 add-ons are 64-bit only and a "
+                    "32-bit process cannot load them, so the feeder runs the "
+                    "network in its host64 helper process."
+                    + (" GITC-Uplift has a 32-bit add-on that hands the "
+                       "network to a 64-bit helper of its own."
+                       if uplift_fits(api, bitness) else "")
                     + (" DirectX 9 is translated to Vulkan by DXVK first."
                        if api == "DX9" else
                        " DirectX 8 is translated to Vulkan by DXVK first "
@@ -744,9 +955,10 @@ def _detect_routes(install_dir: Path, folder: Path, api: str,
         # backbuffer. The feeder's D3D9 support is the 32-bit DXVK path.
         s.options = [RENODX]
         s.recommended = RENODX
-        s.reason = ("64-bit DirectX 9: only the renodx-dlss add-on hooks this "
+        s.reason = ("64-bit DirectX 9: the renodx-dlss add-on hooks this "
                     "directly (D3D9Ex, presentation backbuffer). No motion "
-                    "vectors on this path, so expect the result to be softer.")
+                    "vectors on this path, so expect the result to be softer. "
+                    "GITC-Uplift reaches DirectX 9 too.")
         return s
 
     if api == "Vulkan":
@@ -848,6 +1060,9 @@ LABELS = {
     STANDALONE: "standalone-dlssnr - own feed, DLSS SR and frame generation",
     RENODX: "renodx-dlss - in-process hook (D3D9/11/12), unproven",
     REMIX: "remix - DLSS 5 inside RTX Remix (path tracing)",
+    UPLIFT: "gitc-uplift - one add-on for every API, 32- and 64-bit",
+    AMD: "amd - DLSSNR-AMD, the network on a Radeon card (Vulkan)",
+    FOVEATED: "foveated - CheekyFoveatedDLSS, full DLSS in the centre only",
 }
 
 # One paragraph per route, shown under the dropdown. What it does, what it
@@ -888,8 +1103,8 @@ BLURB = {
                  "mode change needs a restart. F10 compares. Experimental."),
     RENODX: ("ShortFuse's renodx-dlss add-on hooks D3D9, D3D11 and D3D12 "
              "presentation in-process - no bridge, no shaders. Reported "
-             "not working in many games; the only route for 64-bit DirectX "
-             "9, otherwise try the recommended one first."),
+             "not working in many games; one of two routes for 64-bit "
+             "DirectX 9, otherwise try the recommended one first."),
     REMIX: ("This game has an RTX Remix mod. Remix path traces the frame in "
             "its own runtime (the '.trex' folder) and the neural pass runs "
             "there, after DLSS, so the game's DLSS quality setting applies. "
@@ -900,6 +1115,30 @@ BLURB = {
             "pass (NVIDIA's own has none), 'swap the Remix runtime' puts in "
             "a community build that does - experimental, it can undo fixes "
             "the mod's own runtime carried."),
+    UPLIFT: ("ghostinthecamera's GITC-Uplift add-on runs the network itself, "
+             "on the finished frame (every game) or inside the game's own "
+             "DLSS where there is one. One add-on for Direct3D 9 to 12, "
+             "Vulkan and OpenGL, 32- and 64-bit: a 64-bit helper runs the "
+             "network for 32-bit games. Switched on in its own 'GITC Uplift' "
+             "tab in ReShade, where it also has resolution, look and pass "
+             "count. Single-player games only."),
+    FOVEATED: ("ClarkCheekyKent's CheekyFoveatedDLSS hooks the game's own DLSS "
+               "and runs it at full cost only in the centre of the frame, "
+               "cheaper at the edges - for ultrawide screens and VR. Its "
+               "DLSS-NR (neural rendering) runs in the same place on the "
+               "nvngx_dlssnr.dll this tool puts beside it; switch it on in its "
+               "F8 menu. Its own loader, no ReShade. 64-bit games that already "
+               "use DLSS (SR) on DirectX 11/12 or Vulkan; VR games with DLSS "
+               "work the same way, per its author. Its OpenXR layer has an "
+               "installer of its own, which this tool does not run. GPL-3.0."),
+    AMD: ("TheAutomatic's DLSSNR-AMD runs DLSS 5's neural-rendering network "
+          "on a Radeon card through Vulkan - NVIDIA's runtime is neither "
+          "needed nor called. 64-bit games with a DLSS, FSR or XeSS option "
+          "get it as an OptiScaler plugin (End opens NR Control); other "
+          "DirectX 10/11/12 games get it through ReShade, with shader motion "
+          "vectors and its settings on ReShade's Add-ons page. The model is "
+          "read out of NVIDIA's nvngx_dlssnr.dll at install. RDNA4 (RX 9000) "
+          "is its main target; RDNA3 and RDNA3.5 run it as experimental."),
 }
 
 # Per-executable facts the route texts cannot know. Found by people who did
@@ -913,9 +1152,14 @@ QUIRKS: dict[str, str] = {
     "openmw.exe": ("OpenGL: the renodx-dlss5 add-on is pinned to 4.60 here "
                    "(4.70 stalls after four frames on GL) and motion vectors "
                    "come from VORT - LumeniteFX reads none on OpenGL"),
+    "mafia ii definitive edition.exe": (
+        "Mafia II (Definitive Edition) closes itself when the renodx add-on "
+        "hooks neural rendering at start: the install sets "
+        "DirectNeuralRenderingHookStage=0, so start the game and switch "
+        "neural rendering on from the ReShade overlay"),
     "forspoken.exe": ("Forspoken checks the signature of the dxgi.dll in its "
-                      "folder and closes on ReShade's. Not tried on Forspoken "
-                      "yet: on a ReShade route set 'reshade loads as' to "
+                      "folder and closes on ReShade's. On a ReShade route "
+                      "set 'reshade loads as' to "
                       "d3d12.dll; if it refuses that too, the optiscaler route "
                       "with 'loads as' winmm.dll goes through a different file"),
 }
@@ -924,7 +1168,8 @@ QUIRKS: dict[str, str] = {
 # Every route on this list ends up inside the driver's own NGX runtime -
 # the add-on asks the driver to evaluate the model. The Remix route does
 # not: its runtime carries the neural pass itself.
-_NGX_ROUTES = (NATIVE, BRIDGE, FEEDER, OPTI, RENODX, UPSTREAM, STANDALONE)
+_NGX_ROUTES = (NATIVE, BRIDGE, FEEDER, OPTI, RENODX, UPSTREAM, STANDALONE,
+               UPLIFT, FOVEATED)
 # ...and these are the ones that get a renodx-dlss5 add-on, so they are the
 # only ones the 4.55 pin says anything about. OptiScaler runs the model
 # through its own build, the upstream and standalone add-ons through theirs.
@@ -940,6 +1185,28 @@ _DRIVER_KNOWN_GOOD = "616.56"
 # applies on this driver, so the default install does not hit it - a build
 # picked by hand does.
 _DRIVER_CRASH_MIN = "621.01"
+
+
+def uplift_fits(api: str, bitness: int | None) -> bool:
+    """Is GITC-Uplift offered for this game? Direct3D 9 to 12, Vulkan
+    and OpenGL, 32- or 64-bit; not DirectX 8, and not a game whose
+    architecture could not be read."""
+    return bitness in (32, 64) and str(api or "").upper() in (
+        "DX9", "DX10", "DX11", "DX12", "VULKAN", "OPENGL", "UNKNOWN", "", "?")
+
+
+def foveated_fits(api: str, bitness: int | None, native_dlss: bool,
+                  vr: bool = False) -> bool:
+    """Is CheekyFoveatedDLSS offered for this game? 64-bit D3D11, D3D12 or
+    Vulkan with the game's own DLSS SR.
+
+    LIMIT: `vr` changes nothing. A game without DLSS in VR (the add-on's
+    Universal mode) was allowed here, but the route list never offers the
+    route to a game without DLSS, so no install could reach that branch;
+    the parameter stays only for install()'s call."""
+    del vr
+    a = str(api or "").upper()
+    return bitness == 64 and native_dlss and a in ("DX11", "DX12", "VULKAN")
 
 
 def standalone_fits(api: str, bitness: int | None) -> bool:
@@ -1128,6 +1395,27 @@ CONFLICTS: dict[str, tuple[tuple[str, str], ...]] = {
              "reported not working in many games; nothing to tune if it does "
              "nothing, switch route"),
     ),
+    AMD: (
+        ("ingame",
+             "OptiScaler route: turn DLSS, FSR or XeSS on in the game's "
+             "settings; End opens NR Control"),
+        ("folder",
+             "no other ReShade add-on and no OptiScaler of its own in the "
+             "folder"),
+        ("note",
+             "Radeon RX 9000 (RDNA4); RX 7000 and Radeon 700M/800M "
+             "(RDNA3/3.5) as experimental"),
+    ),
+    UPLIFT: (
+        ("ingame",
+             "open ReShade, go to the GITC Uplift tab and tick "
+             "Enable - it starts off"),
+        ("folder",
+             "no other neural add-on in the folder - it refuses to run "
+             "beside one"),
+        ("note",
+             "single-player games only"),
+    ),
     STANDALONE: (
         ("ingame",
              "the game's own DLSS, frame generation and anti-aliasing "
@@ -1138,6 +1426,18 @@ CONFLICTS: dict[str, tuple[tuple[str, str], ...]] = {
         ("folder",
              "not with the renodx add-on, OptiScaler or neural-upstream "
              "in the folder"),
+    ),
+    FOVEATED: (
+        ("ingame",
+             "the game's own DLSS must be on; F8 opens CheekyFoveatedDLSS's "
+             "menu, where NR is switched on"),
+        ("folder",
+             "no other DLSS 5 route and no second CheekyFoveatedDLSS in the "
+             "folder - two NR passes, or two hosts in one game"),
+        ("note",
+             "by ClarkCheekyKent (github.com/ClarkCheekyKent/"
+             "CheekyFoveatedDLSS, GPL-3.0); for VR its OpenXR layer needs "
+             "its own installer, which this tool never runs"),
     ),
     REMIX: (
         ("folder",

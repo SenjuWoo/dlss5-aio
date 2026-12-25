@@ -27,10 +27,13 @@ import subprocess
 import time
 from dataclasses import dataclass
 
+from . import systools
+
 # Application Error covers native crashes; .NET Runtime and Application
 # Hang are the other two a game can end up in. Windows Error Reporting's
 # own provider repeats them, so it is left out.
 PROVIDERS = ("Application Error", ".NET Runtime", "Application Hang")
+ON_LAUNCH_S = 120           # a crash this soon after the process began
 TIMEOUT = 8
 
 
@@ -51,6 +54,11 @@ class Crash:
     module: str
     code: str
     provider: str
+    ran_s: float | None = None      # how long the process had been running
+
+    @property
+    def on_launch(self) -> bool:
+        return self.ran_s is not None and self.ran_s <= ON_LAUNCH_S
 
     def ours(self, written: tuple[str, ...] = ()) -> bool:
         """Certainly a file this tool put there.
@@ -89,7 +97,7 @@ def _ps(script: str) -> str:
     """
     try:
         p = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+            [systools.system_tool("powershell"), "-NoProfile", "-NonInteractive", "-Command",
              "[Console]::OutputEncoding="
              "[System.Text.Encoding]::UTF8; " + script],
             capture_output=True, text=True, encoding="utf-8",
@@ -98,6 +106,17 @@ def _ps(script: str) -> str:
         return p.stdout or ""
     except (OSError, subprocess.SubprocessError):
         return ""
+
+
+def _ran(when: str, began: str) -> float | None:
+    """Seconds from the process start in the record (100 ns steps since 1601,
+    decimal or 0x hex) to the crash, or None when it does not say."""
+    try:
+        start = int(began.strip(), 0) / 1e7 - 11644473600
+        ran = calendar.timegm(time.strptime(when, "%Y-%m-%dT%H:%M:%S")) - start
+    except ValueError:
+        return None
+    return max(ran, 0.0) if -2 <= ran < 30 * 86400 else None
 
 
 def last_crash(exe_name: str, since: float = 0.0,
@@ -167,7 +186,8 @@ def last_crash(exe_name: str, since: float = 0.0,
         if len(fields) > 6 and re.fullmatch(r"[0-9A-Fa-f]{8}", fields[6].strip()):
             code = "0x" + fields[6].strip().upper()
         best = Crash(when=when.replace("T", " "), exe=exe, module=module,
-                     code=code, provider=provider)
+                     code=code, provider=provider,
+                     ran_s=_ran(when, fields[9]) if provider == PROVIDERS[0] and len(fields) > 9 else None)
         break          # newest first
     return best
 
@@ -209,11 +229,32 @@ def describe(c: Crash | None, proxy: str = "",
                 f"A fault in the same place with our file gone is the "
                 f"driver's or the game's.")
     if c.ours(written):
+        # Part of this install is not code this tool wrote: every file it
+        # installs is another project's (#511: dlss5-feed.addon32 was called
+        # "ours to fix", and the reply then sent the fault to the wrong one).
+        who = made_by(c.module)
         return (f"Windows recorded {c.exe} faulting in {c.module} "
                 f"({c.code or 'no code'}).",
-                f"That module is part of this install, at {where}. This is "
-                f"ours to fix: press 'report a bug' so the module, the "
-                f"exception code and the route go in together.")
+                f"That module is part of this install, at {where}"
+                + (f" - {who}'s code, which this tool installs. That is where "
+                   f"it faulted; the cause can still be another file in the "
+                   f"same process that called it. Press 'report a bug' so the "
+                   f"module, the exception code and the route go in together; "
+                   f"another build or route can be tried here."
+                   if who else
+                   ". Press 'report a bug' so the module, the exception code "
+                   "and the route go in together."))
+    if _base(c.module) in _SHARED_RUNTIME:
+        # Every module in the process calls these, so the event names who was
+        # called, not who called (#987: ucrtbase.dll one second after the
+        # game rebuilt its device). "An overlay" there was a guess (#289).
+        return (f"Windows recorded {c.exe} faulting in {c.module} "
+                f"({c.code or 'no code'}).",
+                f"{c.module} is a Windows or Visual C++ runtime library that "
+                f"every module in the process calls, so the event names it, "
+                f"not the caller, at {where}. The last lines of the add-on logs "
+                f"before that time may point to the caller. To tell ours apart "
+                f"from the game's: uninstall from here and start the game once.")
     return (f"Windows recorded {c.exe} faulting in {c.module} "
             f"({c.code or 'no code'}).",
             f"That module is neither the game's executable nor anything this "
@@ -221,6 +262,41 @@ def describe(c: Crash | None, proxy: str = "",
             f"another mod. Close overlays (RivaTuner, Discord, GeForce "
             f"Experience) and try again; if it persists, that module is the "
             f"one to chase.")
+
+
+# Windows' own runtime libraries: a fault in one says who was called.
+_SHARED_RUNTIME = frozenset({
+    "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+    "msvcp140.dll", "ntdll.dll", "kernelbase.dll"})
+
+
+# Which project made a module this tool installs, by its file name. The
+# proxy names (dxgi.dll, d3d9.dll...) are not here: they are ReShade's,
+# DXVK's or OptiScaler's depending on the route, and describe() treats them
+# as ambiguous anyway.
+_MADE_BY_EXACT = {
+    # the standalone route's caller bridge, and OptiScaler's forwarder: both
+    # start with "nvngx" and neither is NVIDIA's
+    "nvngx.dll": "DLSS5-ReShade-AIO (standalone-dlssnr)",
+    "nvngx.dll_dlssnr.dll": "OptiScaler",
+}
+_MADE_BY = (("dlss5-feed", "DLSS5-Feeder"), ("vklayer_feed", "DLSS5-Feeder"),
+            ("dlss5-dx11-bridge", "dlss5-bridge"),
+            ("renodx", "renodx-dlss5"),
+            ("standalone-dlssnr", "DLSS5-ReShade-AIO (standalone-dlssnr)"),
+            ("dlss5-bridge", "dlss5-bridge"),
+            ("nvngx.dll.addon", "neural-upstream"),
+            ("reshade", "ReShade"), ("optiscaler", "OptiScaler"),
+            ("rtx40mfg", "RTX40MFG-Unlock"), ("mfgunlocker", "RTX40MFG-Unlock"),
+            ("nvngx", "NVIDIA's DLSS runtime"))
+
+
+def made_by(module: str) -> str:
+    """The project whose file `module` is, or "" when the name says nothing."""
+    low = _base(module or "")
+    if low in _MADE_BY_EXACT:
+        return _MADE_BY_EXACT[low]
+    return next((who for k, who in _MADE_BY if low.startswith(k)), "")
 
 
 # How Windows starts an executable, as opposed to how it ended. An elevated

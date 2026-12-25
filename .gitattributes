@@ -1,0 +1,9 @@
+# Text is LF in the repository; Windows' own scripts stay CRLF on disk.
+* text=auto
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.py text diff=python
+*.png binary
+*.ico binary

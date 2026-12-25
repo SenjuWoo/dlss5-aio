@@ -8,151 +8,155 @@
 [![Portable](https://img.shields.io/badge/install-portable%2C%20no%20Python-8fc49b?labelColor=1b1c1b)](#install)
 [![License: MIT](https://img.shields.io/badge/license-MIT-7FB6D6?labelColor=1b1c1b)](LICENSE)
 
-**[Install](#install)** · **[Tour](#a-short-tour)** · **[Command line](#command-line)** · **[Runtime versions](#runtime-versions-and-where-they-come-from)** · **[How it works](#how-it-works)** · **[Changelog](CHANGELOG.md)**
+**[Install](#install)** · **[What it does](#what-it-does-to-a-game)** · **[Everything has a way back](#everything-has-a-way-back)** · **[Command line](#command-line)** · **[File versions](#file-versions-and-where-they-come-from)** · **[Changelog](CHANGELOG.md)**
 
 </div>
 
-DLSS 5 AIO is one portable Windows app for two jobs: updating the NVIDIA, AMD and Intel
-upscaler DLLs a game already ships to the publishers' own signed builds, and installing
-DLSS 5 neural rendering through the route that fits the game. It reads the game's executable,
-graphics API and existing integration before it touches anything, shows you what will happen
-first, keeps the originals, and puts them back when you ask.
+One portable Windows app that finds your games and manages everything DLSS around them: the
+DLSS, FSR and XeSS files they ship, DLSS 5 neural rendering, the NVIDIA driver's per-game
+settings and the Windows options that matter to a game. It shows what will change before it
+changes, writes down every change, and puts all of it back when you ask.
 
-## What you get
+![The game page: the main actions, a summary of the driver settings, files and history, and tabs for each](docs/images/aio-game.png)
 
-- **Runtime updates across vendors.** NVIDIA Super Resolution, Frame Generation and Ray Reconstruction; Intel XeSS SR, DX11 bridge, FG and XeLL; AMD combined DX12/Vulkan and the split loader, upscaler and frame generation. Individually or across the whole library.
-- **Versions read, not guessed.** Each DLL's version comes from its own version resource, and the newest build comes from the publishers' repositories, checked against the file id GitHub lists for it and the publisher's signature.
-- **Neural rendering routes.** Native NGX, upstream, OptiScaler, RenoDX, bridge, feeder/helper, standalone and existing RTX Remix routes, chosen from the game's API, architecture and your card, with a **what will happen?** preview before installation.
-- **A way back.** Original-file backups, durable recovery records, staged writes and rollback. **restore original** and **uninstall** return the recorded originals and keep any later edit of yours beside them.
-- **Guards.** Detected anti-cheat installations and running games are held by default and skipped by bulk updates.
-- **Portable.** Extract and run. No Python, no installer, no separate manager. Settings and caches stay apart from installed Autopilot, Swapper and Manager apps.
+<sub>All pictures show the running app with made-up test games and an example PC.</sub>
 
-![The AIO runtime-updates window listing NVIDIA, AMD and Intel DLLs in disposable test games, each with its current build, the newer build and an update button](docs/images/aio-runtimes.png)
+## What it does to a game
 
-The window above is the running application with disposable fixture games. It shows the interface, not in-game neural rendering or performance.
+| | Options | Touches |
+| --- | --- | --- |
+| **DLSS, FSR, XeSS files** | Update DLSS Super Resolution, Frame Generation and Ray Reconstruction, AMD FSR and Intel XeSS to the publishers' own signed builds, give a game an earlier NVIDIA build, or lock it so it is left alone. One game, the ones you picked, or the whole library. | the DLLs the game already has |
+| **DLSS models** | Super Resolution model K, L, M or J and its quality mode, Ray Reconstruction model and mode, frame generation model, multi frame generation 2x to 6x or dynamic, and the newest DLSS files the driver itself holds. | the driver's profile for this game |
+| **Frame rate and latency** | Smooth Motion, low latency mode, frame cap with a suggestion for your monitor, background frame cap, vertical sync. | the driver's profile |
+| **Picture and memory** | Anisotropic and texture filtering, Resizable BAR, power mode, how Vulkan and OpenGL games are shown. | the driver's profile |
+| **Windows** | Which graphics card runs the game, full screen optimisations, display scaling, run as administrator. | Windows' settings for this program |
+| **Neural rendering** | DLSS 5 through the route that fits the game: native, OptiScaler, RenoDX, bridge, feeder with a 32-bit helper, standalone, RTX Remix and more, with a preview of every file first. On the OptiScaler route also render scale, output scaling, sharpness, texture sharpness and a frame cap. | the game folder |
+| **Is it working?** | Reads the logs after a session and says what loaded, what ran and what to do if it did not. | nothing |
 
-![Terminal: DLSS5-AIO.exe --version prints 2.2.5; --scan-dlls on a fixture game reads nvngx_dlss 3.7.20, nvngx_dlssg 3.7.10 and libxess 1.3.0.10 from the files, and lists the publishers' newest builds: NVIDIA 310.9.16 for SR, FG and RR, Intel XeSS 2.0.2.68](docs/presentation/screenshot-scan.png)
+The driver and Windows options change no file in the game folder. They need an NVIDIA card
+only where the row says driver; DLSS, FSR and XeSS files can be updated on any PC.
 
-![Terminal: --update-dlls on a disposable fixture replaces NVIDIA frame generation 3.7.10 with 310.9.16; --scan-dlls then reports state updated, original 3.7.10, backup true; --restore-dlls puts 3.7.10 back](docs/presentation/screenshot-update-restore.png)
+![The driver and Windows tab: four ready-made sets on top, then every setting of the driver with its own choice](docs/images/aio-driver.png)
 
-![Terminal: --check on the fixture game lists the neural-rendering routes with a one-line reason each, marks OptiScaler as recommended, reports status ready and prints the install plan, without writing a file](docs/presentation/screenshot-check.png)
+## Finding games
 
-The three terminal shots are real runs of the packaged 2.2.5 executable against fake game folders in a temp directory; the update downloaded the real NVIDIA-signed DLL. No real game was touched.
+Steam, Epic, GOG, Ubisoft Connect, EA, Battle.net, Xbox, Amazon, itch.io and other launchers,
+emulators with their games, plain `Games` folders on every local drive, and anything you add by
+hand. Tools, SDKs and dedicated servers are left out. Sort by name, launcher, graphics API, route or
+status, filter by what is installed, works or needs an update, search by name or launcher, choose the
+cover size, and Ctrl+click to change several games at once.
+
+![The library: covers with paper tags, each with the game's DLSS version, and a banner for the games picked](docs/images/aio-library.png)
+
+## Everything has a way back
+
+- **Before a file is replaced** the original is copied, checked byte by byte and recorded. **restore original** and **uninstall** put it back.
+- **Driver and Windows settings** are recorded with the value they had, and only taken back while the value is still the one this app wrote. What NVIDIA App, the control panel or you set since then stays.
+- **Files you edited afterwards** are kept beside the restored original, under a name containing `.dlss5-aio-displaced` (neural rendering) or `.dlss5-dlss-displaced` (DLSS, FSR and XeSS files).
+- **my PC** lists every change in force in every game, with one button that puts all of it back, and a history.
+- **A crash or power cut** in the middle leaves a record. The next install, repair or uninstall of that game puts a cut-off installation right; the next update or restore does the same for DLSS, FSR and XeSS files.
+
+Games with a known anti-cheat, games that are only played online and games that are running are
+skipped by updates of the whole library. Changed DLLs and injected add-ons can get an account banned; no tool can
+promise otherwise.
+
+![my PC: the check of this PC, what is in force, and the history](docs/images/aio-pc.png)
 
 ## Install
 
 1. Download the ZIP from the [latest release](https://github.com/SenjuWoo/dlss5-aio/releases/latest) and extract it.
-2. Run **DLSS5-AIO.exe**. No Python or separate manager installation is needed.
+2. Run **DLSS5-AIO.exe**.
 
-Keep the extracted folder together: **DLSS5-AIO.exe** needs the `_internal` folder beside it. The ZIP's SHA256 is in `SHA256SUMS.txt` on the release page. The app is unsigned, so SmartScreen may warn on first run. Defender flagged the older single-file 2.0.1 build as a false positive; since 2.0.2 the release is a one-folder build, and since 2.2.3 its launcher is compiled from source for the same reason.
+Windows 10 or 11, 64-bit. No installer and no Python; `_internal` has to stay beside the program.
+The app is not signed, so SmartScreen may ask once. Neural rendering needs an NVIDIA RTX card, or a
+Radeon RX 9000 through the DLSSNR-AMD route (RX 7000 and Radeon 700M/800M are experimental). The
+driver options need an NVIDIA card with a current driver.
 
-Windows 10/11 x64 is required. Runtime maintenance does not require an NVIDIA GPU. Neural rendering requires a supported NVIDIA RTX GPU and a matching community/runtime route; the detected card determines the compatible runtime. RTX 40 users are not offered the RTX 50-only NR build.
+To check a download: its SHA256 is in `SHA256SUMS.txt` on the release page, and
+`gh attestation verify DLSS5-AIO-v3.0.0-win-x64.zip --repo SenjuWoo/dlss5-aio` traces it to the
+commit and the public build that made it.
 
-The app can update itself from the release page, only when you ask. The ZIP and the executable inside it are checked against the release's `SHA256SUMS.txt`, and the previous build stays beside the new one as `DLSS5-AIO.old.exe` and `_internal.old` through the new build's first run, so a bad build can be rolled back by hand.
+When a newer version is out, the app downloads it in the background and replaces itself only when
+you press the button; the help menu turns the download off. The previous build stays beside the new one as
+`DLSS5-AIO.old.exe` and `_internal.old` until the new one has started once.
 
-## A short tour
+## First steps
 
-1. Press **scan** to find installed games, or **add a game** for a folder or executable.
-2. Open **runtimes** to update compatible existing NVIDIA, AMD and Intel DLLs, individually or across the library. **restore original** restores the game's own files.
-3. To install neural rendering, open a game. The app reads its executable, graphics API and existing integration, recommends a route and offers **what will happen?** before installation. Components download from their upstream sources when needed.
-4. Play the game, then use **did it work?** to inspect loading/evaluation evidence. **uninstall** removes verified installation files and restores recorded originals. Unproven historical files and backups are retained for review.
+1. **scan** finds your games.
+2. **DLSS files** shows what can be updated. **update all** does it for every game that is not running, locked, only played online or protected by an anti-cheat.
+3. Open a game for the rest. **what will happen?** lists every file before a neural rendering install.
+4. Play, then press **did it work?**
 
-Screen capture, video enhancement and image processing are not part of this app.
+Tab, arrow keys, Return and Space work everywhere, and the window follows Windows' display
+scaling, also when it moves to another monitor. English, 简体中文, русский, español and português
+(Brasil); the language is in the help menu.
 
-### Two workflows, one application
-
-| Workflow | Coverage | Boundary |
-| --- | --- | --- |
-| Existing runtime updates | NVIDIA Super Resolution / Frame Generation / Ray Reconstruction; Intel XeSS SR / DX11 bridge / FG / XeLL; AMD combined DX12/Vulkan and split loader/upscaler/FG | Exact compatible Windows x64 filenames only. Static FSR integrations and unknown DLL ABIs cannot be upgraded by copying a different DLL. |
-| Neural rendering | Native NGX, upstream, OptiScaler, RenoDX, bridge, feeder/helper, standalone and existing RTX Remix routes | Route availability depends on GPU, API, architecture, driver and game. Installation is not proof that frames evaluated successfully. |
-| Legacy games | 32-bit helper and appropriate proxy/translation routes for older APIs | An x86 game needs an x86 proxy. DX9 translation and a game's native DX11 executable are different choices. |
-| Recovery | Installation preview, durable recovery records, original-file backups, staged writes, rollback, restore, log diagnosis | Historical records without hashes cannot prove ownership. Other managers do not share AIO's locks; close them before changing the same game. |
-
-Detected anti-cheat installations and running games are held by default; bulk updates exclude them. DLL replacement is not inherently anti-cheat safe.
+![DLSS files: every upscaler file per game with its version and the newest one](docs/images/aio-dlss-files.png)
 
 ## Command line
 
-Everything the window does to one game is also a command. Malformed options fail without installing anything, and DLL maintenance and injection options cannot be mixed.
+Installing, removing, updating and restoring are also commands; picture settings and RTX Remix mods
+are set in the window. `DLSS5-AIO-cli.cmd` waits until the work is done, so `.\DLSS5-AIO-cli --scan-all > games.json`
+and the exit code work in PowerShell and in scripts: 0 is done, 1 failed, 2 a wrong option that changed nothing.
 
 | Command | Does |
 | --- | --- |
-| `DLSS5-AIO.exe --version` | Prints the app version. |
-| `DLSS5-AIO.exe --self-test` | Checks the packaged modules and CA bundle without touching a game; prints JSON. |
-| `DLSS5-AIO.exe "D:\Games\Game" --scan-dlls` | Reads the game's runtime DLL versions and the publishers' newest builds; read-only, prints JSON. |
-| `DLSS5-AIO.exe "D:\Games\Game" --update-dlls` | Updates compatible existing runtime DLLs, keeping the originals. |
-| `DLSS5-AIO.exe "D:\Games\Game" --restore-dlls` | Restores the originals from runtime maintenance. |
-| `DLSS5-AIO.exe "D:\Games\Game" --check` | Neural-rendering compatibility, recommended route and install plan, without installing. |
-| `DLSS5-AIO.exe "D:\Games\Game" --route feeder` | Installs neural rendering with the named route (`native`, `upstream`, `optiscaler`, `renodx`, `bridge`, `feeder`, `standalone`, `remix`); without `--route` the recommended one. |
-| `DLSS5-AIO.exe "D:\Games\Game" --remove` | Restores the files a neural installation changed. |
+| `DLSS5-AIO-cli --list-games` | Every game found on this PC, as JSON. |
+| `DLSS5-AIO-cli --scan-all` | The DLSS, FSR and XeSS versions of all of them, as JSON. Writes nothing. |
+| `DLSS5-AIO-cli --update-all` | Updates them, except games that are running, hidden, locked, only played online or have an anti-cheat. |
+| `DLSS5-AIO-cli --restore-all` | Puts every game's own DLSS, FSR and XeSS files back, except in running games and in folders Windows does not let it read. A changed game whose program is missing counts as failed. Neural rendering stays; `--remove` takes it out per game. |
+| `DLSS5-AIO-cli "D:\Games\Game" --scan-dlls` | The versions in one game and the newest builds. |
+| `DLSS5-AIO-cli "D:\Games\Game" --update-dlls` | Updates one game, keeping the originals. With `--build 310.9.1` it gets that NVIDIA build instead of the newest. |
+| `DLSS5-AIO-cli "D:\Games\Game" --restore-dlls` | Puts its own files back. |
+| `DLSS5-AIO-cli "D:\Games\Game" --check` | Which neural rendering routes fit, and the plan. Installs nothing. |
+| `DLSS5-AIO-cli "D:\Games\Game" --route feeder` | Installs neural rendering by that route; without `--route`, by the recommended one. A game with an anti-cheat also needs `--allow-anticheat`. |
+| `DLSS5-AIO-cli "D:\Games\Game" --remove` | Takes the installation out. |
 
-Further install options: `--dxvk` / `--no-dxvk`, `--remix-swap`, `--vr`, `--no-gpu-pref`, `--opti-build`, `--own-fg` (OptiScaler, D3D12 only) and `--debug`. `DLSS5-AIO.exe --help` lists them. A relative game path works as well as an absolute one (2.2.4 and older read every version as blank for a relative path; fixed in 2.2.5).
+`DLSS5-AIO-cli --help` lists every option.
 
-## Runtime versions and where they come from
+## File versions and where they come from
 
-The built-in list holds the publishers' own signed builds as of October 30, 2026:
-
-| Runtime | Built-in version | Source |
+| Files | Built-in version | Source |
 | --- | --- | --- |
-| NVIDIA SR / FG / RR (`nvngx_dlss`, `nvngx_dlssg`, `nvngx_dlssd`) | **310.9.16** | NVIDIA's DLSS SDK; the RHI community mirror carries the same version as an alternative, and SDK 310.9.1 stays selectable |
-| AMD loader / upscaler / frame generation (split layout) | 2.3.0.4555 / 4.1.2.4555 / 4.0.2.4555 | AMD FidelityFX SDK **2.4.0** |
-| AMD combined DX12 / Vulkan | 1.0.1.41314 | AMD FidelityFX SDK 1.1.4 |
-| Intel XeSS SR, DX11 bridge / FG / XeLL | 2.0.2.68 / 1.3.1.78 / 1.3.2.10 | Intel XeSS SDK **3.0.2** |
+| DLSS Super Resolution, Frame Generation, Ray Reconstruction | **310.9.16** | NVIDIA DLSS SDK |
+| FSR loader / upscaler / frame generation | 2.3.0.4555 / 4.1.2.4555 / 4.0.2.4555 | AMD FidelityFX SDK **2.4.0** |
+| FSR combined DX12 / Vulkan | 1.0.1.41314 | AMD FidelityFX SDK 1.1.4 |
+| XeSS and its DX11 bridge / frame generation / XeLL | 2.0.2.68 / 1.3.1.78 / 1.3.2.10 | Intel XeSS SDK **3.0.2** |
 
-Downloads are checked against immutable source identities, size, SHA256, PE architecture and actual DLL version. SDK release numbers differ from the individual DLL versions.
+The app also asks NVIDIA's, AMD's and Intel's repositories itself. A newer file is taken only
+when it matches the id GitHub lists for it and carries the publisher's valid signature. Every
+download is checked for size, SHA256, architecture and version before it is used, and the
+built-in list keeps working offline. Details: [where each file comes from](docs/RUNTIME-SOURCES.md).
 
-The app also asks the publishers itself. The first runtime lookup of a run and every **check again** read NVIDIA's, AMD's and Intel's repositories; a newer file is taken only when it matches the id GitHub lists for it and carries the publisher's valid signature. A failed lookup keeps the built-in list, which also works offline. See [the complete source/version record](docs/RUNTIME-SOURCES.md).
+A new file is not always a better picture. If a game looks worse, put its own file back or
+choose another model under **driver & Windows**.
 
-**The 2x faster DLSS 5 model shipped on October 16 as `nvngx_dlssnr` 310.9.16.** That runtime carries two models: A, the September one, and B, the smaller FP8 model that is up to 40% faster at the same settings and is the default when the runtime is asked for nothing. The build list offers it from the RHI mirror, and the **NR model** row writes the choice where the installed route reads it (`[RenoDX.DLSS5] NRPreset` in ReShade.ini, `[DlssNr] Preset` in OptiScaler.ini). Frame Generation Preset C is a separate thing. [NVIDIA announcement](https://www.nvidia.com/en-us/geforce/news/dlss-5-faster-ai-model-hogwarts-legacy-rtx-spark-laptops/)
+## Good to know
 
-## How it works
+- **Replacing a file updates what a game has.** It does not add DLSS to a game without it, and it cannot update FSR that is compiled into the game.
+- **An installed route is not proof that it renders.** That depends on the game, card and driver, which is what **did it work?** is for.
+- **Close other mod managers, launchers that are updating the game, and emulators** before a change. The app locks its own work against a second copy of itself, not against other programs.
+- **The log** is `%LOCALAPPDATA%\dlss5-aio\aio.log`; **debug logging** in the help menu adds detail. **report** fills in a GitHub form with private values removed; nothing is sent until you submit it.
+- **What it asks the internet for:** a newer version of the app, the newest file versions and components from GitHub, and what worked for other players from [DLSS5-Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot)'s public list. None of it sends anything about you or your games. Looking up covers sends game names to Steam, so the app asks before the first time. The library's **view** menu turns the shared results and the cover lookups off.
+- Screen capture, video and image processing are not part of this app.
 
-### Detection and routes
-
-The app reads the game's executable for its architecture and graphics API, finds the upscaler runtimes it already ships, and checks the detected card and driver. From that it ranks the routes and recommends one; `--check` and **what will happen?** print the same plan the installation will follow.
-
-Estimated motion vectors, missing depth, UI composition and renderer-specific behavior can affect the result. The app diagnoses observed logs instead of promising every game will work.
-
-### Saints Row: The Third and older games
-
-The original 32-bit DX11 executable uses a matching 32-bit ReShade proxy and feeder/helper route. The retained historical helper log records 2560x1440 DLAA and over 99,000 evaluations. That is dated evidence from the prior setup, not a fresh test of this release. Actual DX9 games may need translation before the helper path; the executable/API detector and route preview make that distinction.
-
-### Recovery and the v2.0.1 audit
-
-The October 15 audit tightened downloads, archive extraction, self-update, detection, settings, tuning and restoration. Installations save recovery information before changing files or Windows graphics preferences. Failed backup/checkpoint operations stop replacement; vanished payloads and failed restoration report incomplete results. Reinstalling and turning frame-generation options off retain the original files instead of claiming them as app-owned output. See [the audit record](docs/AUDIT.md).
-
-If a file changed after installation, recovery preserves that edit beside it under an unused `.dlss5-aio-displaced` name before restoring the original. Historical records without per-file hashes cannot establish ownership retroactively: unknown files remain, and a restored legacy backup is retained for review. Historical emulator or ASI-loader backups without the required byte record are not automatically restored. An **incomplete** result keeps the recovery record; inspect the log before retrying. The prior [v2.0.0 release](https://github.com/SenjuWoo/dlss5-aio/releases/tag/v2.0.0) remains available.
-
-Per-game, profile and cache locks coordinate AIO processes. Other managers, game updaters and emulators do not honor these locks. Close them during changes; byte rechecks cannot stop another application from writing after an operation finishes.
-
-### Logs and reports
-
-Log: `%LOCALAPPDATA%\dlss5-aio\aio.log`. Failures retain their cause. Detailed logging is off by default; enable **debug logging** in help, pass `--debug`, or set `DLSS5_AIO_DEBUG=1`.
-
-Report buttons prepare a GitHub issue form. Opening the browser sends its prefilled details to GitHub; publication still requires submitting the issue. Common local paths, credentials, email/IP addresses and URL secrets are redacted, but review the form for identifying details before submitting it.
-
-## Build and validation
-
-The application uses Python's standard library and Tk, plus Mozilla's CA certificate bundle (certifi) so downloads work on a Windows whose own root store is still sparse. Python 3.12 and PyInstaller are development tools; the release contains their required runtime. `pip install -r requirements-build.txt` installs what a build needs.
+## Build it yourself
 
 ```powershell
-python -m unittest discover -s app/tests -p 'test_aio_*.py'
-python -m unittest discover -s app/tests -p 'test_runtimecatalog.py'
-python app/tests/test_scan.py
-python app/tests/test_reshade_ini.py
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Test-Refresher.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Build-Release.ps1
+python -m venv .venv
+.venv\Scripts\python -m pip install --require-hashes -r requirements-build.txt
+.venv\Scripts\python scripts\check.py
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Build-Release.ps1 -Python .venv\Scripts\python.exe
 ```
 
-`Build-Release.ps1` freezes the app, packs the ZIP and then runs `scripts/verify_package.py` on a fresh extraction: payload boundaries, licences, `--version`, `--self-test`, a rejected unknown option and a relative-path runtime scan, all from the packaged executable. CI runs every step above on Windows, plus the link and restricted-file check `scripts/check_release.py`.
+Python 3.14 and, for the launcher and the in-game probe, the Visual Studio C++ build tools. The
+app itself uses only Python's standard library, Tk and Mozilla's certificate bundle.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout of the source and the tests,
+[SECURITY.md](SECURITY.md) how to report a vulnerability.
 
-The real component installation fixture is `app/tests/test_install.py`. It installs/uninstalls publisher downloads into disposable x64/x86 game folders and exercises route switching; it does not launch a real game. Large upstream reference suites have additional upstream-specific assumptions and are not the release gate. Exact completed checks and remaining gaps are recorded in [STATE.md](STATE.md).
+## Credits and licence
 
-## Source, licenses and the old pack
-
-AIO's game engine and interface reuse MIT-licensed [DLSS5-Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot). [Immutable provenance and fork boundaries](app/UPSTREAM.md) · [Credits](CREDITS.md) · [Licenses](LICENSE.md).
-
-The portable release contains the application and documentation, not NVIDIA/AMD/Intel runtimes or third-party installers. Downloaded components retain their publishers' licenses. The original folder 01–06 manual pack is retained as a reference; its last known-good [v1.4.8 release](https://github.com/SenjuWoo/dlss5-aio/releases/tag/v1.4.8) and root `SHA256SUMS.txt` describe that legacy archive, not the new executable. Folder 06 remains available as a separately tested console refresher.
-
-## Changelog
-
-See [CHANGELOG.md](CHANGELOG.md).
+MIT. The installer engine began as a fork of [DLSS5-Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot)
+([what was taken and what differs](app/UPSTREAM.md)). ReShade, OptiScaler, RenoDX, DLSS5-Feeder and
+the other components are downloaded from their authors when a route needs them and keep their own
+licences: [credits](CREDITS.md), [licences](LICENSE.md). Not affiliated with NVIDIA, AMD or Intel.

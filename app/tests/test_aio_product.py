@@ -153,7 +153,7 @@ class ProductTests(unittest.TestCase):
                 control._community, control.plans = None, {}
                 control.game_class, control._autopilot_run = lambda: "", Mock()
                 control.shell = SimpleNamespace(ask=Mock())
-                def nested_job(*args, **kwargs):
+                def nested_job(*args, control=control, **kwargs):
                     control.busy = True
                     return True
                 control._anticheat_ok = nested_job
@@ -381,9 +381,9 @@ for index in range(12):
         game = games.Game("Fixture", self.root, exe=self.root / "game.exe", bitness=64, api="DX12")
         options = installer.Options(path=dlss.OPTI, own_fg="", gpu_pref=False)
         report = installer.Report(game_root=self.root, written=list(record["files"]),
-                                  preinstalled=set(record["files"]), hashes=dict(record["hashes"]))
+                                  preinstalled=set(record["files"]), hashes=dict(record["hashes"]), prior=record)
         report.checkpoint = lambda: installer._write_manifest(self.root, game, options, report, "", "stable", False)
-        installer._place_own_fg(self.root, options, report, lambda *_: None, lambda *_: None)
+        installer._clear_own_fg(self.root, options, report, lambda *_: None)
         self.assertEqual(path.read_bytes(), b"game original")
         self.assertTrue(installer._write_manifest(self.root, game, options, report, "", "stable", True))
         installer.uninstall(game)
@@ -433,6 +433,7 @@ for index in range(12):
         control.busy, control.route = False, dlss.FEEDER
         control._tune = autotune.Suggestion(70)
         control.settings, control.write, control.refresh = {"workres": 100}, Mock(), Mock()
+        control.shell = Mock()
         with patch.object(installer, "apply_tune", side_effect=OSError("locked")) as apply, \
                 patch("core.ui.ctl_game.feedcfg.write", side_effect=AssertionError("unsafe direct write")):
             control.apply_tune()
@@ -472,7 +473,7 @@ for index in range(12):
         (self.root / "portable.txt").touch()
         config = self.root / "settings.ini"
         self.enterContext(patch.dict(emulators._BACKENDS, {
-            "duckstation": replace(emulators._BACKENDS["duckstation"], locate=lambda _exe: [config])}))
+            "duckstation": replace(emulators._BACKENDS["duckstation"], locate=lambda _exe, config=config: [config])}))
         config.write_bytes(b"[GPU]\r\nRenderer = Vulkan\r\n[Audio]\r\nVolume = 75\r\n")
         return profile, exe, config
 
@@ -572,7 +573,7 @@ for index in range(12):
                 config = folder / "settings.cfg"
                 config.write_bytes(original)
                 profile = next(p for p in emulators.PROFILES if p.key == key)
-                spec = replace(emulators._BACKENDS[key], locate=lambda _exe: [config])
+                spec = replace(emulators._BACKENDS[key], locate=lambda _exe, config=config: [config])
                 with patch.dict(emulators._BACKENDS, {key: spec}):
                     emulators.set_backend(profile, folder / "emulator.exe")
                     emulators.restore_backend(profile, folder / "emulator.exe")
@@ -602,7 +603,7 @@ for index in range(12):
         control.game = games.Game(str(self.root / "PrivateGame"), self.root)
         control.route, control._last_diag, control._last_crash = dlss.FEEDER, None, None
         control.root = SimpleNamespace()
-        control.shell = SimpleNamespace(page=SimpleNamespace(name="game"))
+        control.shell = SimpleNamespace(page=SimpleNamespace(name="game"), banner=Mock())
         with patch.object(reportui, "ask", return_value={}), \
                 patch.object(diagnose, "issue_body", return_value="reviewed details"), \
                 patch.object(uiapp.gpu, "detect", return_value=(None, None)), \

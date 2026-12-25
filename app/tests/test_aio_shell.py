@@ -4,7 +4,6 @@ import io
 import os
 import subprocess
 import sys
-import os
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 import tempfile
 import unittest
@@ -25,7 +24,7 @@ spec.loader.exec_module(entry)
 class AioShellTests(unittest.TestCase):
     def test_isolated_profile_and_game_only_rail(self):
         self.assertEqual(update.REPO, "SenjuWoo/dlss5-aio")
-        self.assertEqual(update.VERSION, "2.2.5")
+        self.assertRegex(update.VERSION, r"^\d+\.\d+\.\d+$")
         self.assertEqual(net.CACHE.parent.name, "dlss5-aio")
         self.assertEqual(prefs.FILE.parent.name, "dlss5-aio")
         self.assertEqual(log.FILE.name, "aio.log")
@@ -33,9 +32,16 @@ class AioShellTests(unittest.TestCase):
         self.assertNotIn("video", [item[0] for item in shell.Shell.RAIL_ITEMS])
         self.assertEqual(app.MUTEX_NAME, "Local\\DLSS5AIOWindow")
 
-    def test_no_automatic_upstream_community_reads(self):
-        with patch.object(net, "fetch_text", side_effect=AssertionError("unexpected network")):
-            self.assertEqual(community.fetch(force=True), {})
+    def test_other_players_results_are_one_public_file_and_can_be_turned_off(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(net, "CACHE", Path(folder)), \
+                patch.object(net, "fetch_text", return_value=b'{"games": {}}') as fetch, \
+                patch.dict(os.environ, {"DLSS5_AIO_OFFLINE": ""}):
+            with patch.object(prefs, "get", return_value=False):
+                self.assertEqual(community.fetch(force=True), {})
+            fetch.assert_not_called()
+            with patch.object(prefs, "get", side_effect=lambda _name, default=None: default):
+                community.fetch(force=True)
+            fetch.assert_called_once_with(community.FEED_URL)
 
     def test_invalid_cli_never_installs(self):
         cases = (["--video"], ["--unknown"], ["--update-dlls"], ["--remove"],
@@ -63,7 +69,7 @@ class AioShellTests(unittest.TestCase):
             self.assertIn("resolved choice", log.FILE.read_text())
 
     def test_source_entrypoint_subprocess(self):
-        for flag, expected in (("--version", "2.2.5"), ("--self-test", '"status": "ok"')):
+        for flag, expected in (("--version", update.VERSION), ("--self-test", '"status": "ok"')):
             with self.subTest(flag=flag):
                 result = subprocess.run([sys.executable, str(APP / "dlss5_aio.py"), flag],
                                         capture_output=True, text=True, timeout=30)

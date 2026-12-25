@@ -24,7 +24,6 @@ DXVK is MIT-licensed; releases are at github.com/doitsujin/dxvk.
 from __future__ import annotations
 
 import shutil
-import tarfile
 import tempfile
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -113,7 +112,8 @@ def logs_for(exe: Path | None) -> tuple[str, ...]:
 
 def resolve() -> tuple[str, str]:
     """(version, download_url) of the latest DXVK release archive."""
-    rel = net.json_get(API)
+    from . import sources
+    rel = sources.json_or_html(API)
     for a in rel.get("assets", []):
         n = a["name"].lower()
         if n.startswith("dxvk-") and n.endswith(".tar.gz") and "native" not in n:
@@ -122,6 +122,7 @@ def resolve() -> tuple[str, str]:
 
 
 def _extract(tgz: Path, member_suffix: str, dest: Path, writer=None) -> None:
+    import tarfile
     from . import installer
     with tarfile.open(tgz, "r:gz") as t:
         suffix = tuple(PurePosixPath(member_suffix.lower()).parts)

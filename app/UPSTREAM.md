@@ -1,61 +1,49 @@
-# Game installer provenance
+# Where the installer engine comes from
 
-The game installation engine and the window's structure are adapted from the MIT-licensed
-[DLSS5-Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot) at commit
-`f7e347c6493361e30c6609f40be66ee2e77677ce` (2026-10-14), version 2.0.8.
-Its copyright and license are retained in `UPSTREAM-LICENSE.txt`.
-Since 2.1.0 the visual design (palette, type, navigation, controls, icon and page
-layouts) is original to DLSS 5 AIO; see `DESIGN.md`.
+The game installation engine is adapted from the MIT-licensed
+[DLSS5-Autopilot](https://github.com/Kizzuwatnaa/DLSS5-Autopilot). Its copyright and
+license are retained in [UPSTREAM-LICENSE.txt](UPSTREAM-LICENSE.txt).
 
-DLSS 5 AIO separates its profile, cache, log, application mutex and updater from
-Autopilot. Existing Autopilot preferences are neither imported nor overwritten.
-The game-directory manifest and backup suffixes remain recognizable, but the
-v2.0.1 fork adds byte-ownership hashes and durable checkpoints. Earlier records
-without hashes cannot certify originals retroactively: unknown files and
-backups are retained, and some legacy restoration requires manual review.
-Other installer applications do not honor AIO's game/profile/cache locks;
-close them before modifying the same files.
+| | Upstream commit | Version |
+| --- | --- | --- |
+| Fork point | `f7e347c6493361e30c6609f40be66ee2e77677ce` | 2.0.8 |
+| Merged for 3.0.0 | `b04f044b` | 3.0.1, the Python application |
 
-Video, screen capture and image processing are excluded from this application's
-interface and CLI. The internal video helper remains because shared upstream
-diagnostic and game-control modules import its data structures. Remix and VR are
-game installation routes and remain available with their existing limitations.
-Community issue reports target SenjuWoo/dlss5-aio; automatic community-result
-downloads are disabled until this fork publishes its own verified aggregate.
+The merge was a three-way merge per file, with the fork point as the base. The look of the
+window (palette, type, navigation, controls, icon, page layouts), the DLSS files page, the driver
+and Windows settings, the change record, **my PC** and the command line for the whole library are
+this project's own; see [DESIGN.md](https://github.com/SenjuWoo/dlss5-aio/blob/main/DESIGN.md).
 
-Native NVIDIA SR/RR/FG installation shares AIO's SHA256-pinned runtime catalog
-with DLL maintenance: NVIDIA's own signed SDK build 310.9.16 is the automatic
-choice, with the RHI community mirror's copy of the same version and NVIDIA SDK
-310.9.1 retained as selectable alternatives. A build newer than the pins is
-taken from the publisher's repository once it matches the listed file id and
-carries the publisher's signature. The installer validates these downloads
-before preserving or replacing a game file. Neural-rendering runtime selection
-remains separate and GPU-aware; updating SR/RR/FG does not provide a newer
-neural-rendering model. The pins are the October 30 snapshot. Refreshed mirror
-DLLs without a bundled extracted-DLL pin require a freshly verified valid
-NVIDIA publisher signature; known exact SHA256 pins can be reused offline.
+## What this fork does differently
 
-The October 15 v2.0.1 re-audit adds source-bound and bounded downloads,
-preflighted archives, bounded/reaped extractor processes, whole-package
-self-update checks, staged config/tuning writes and failure-aware restoration.
-Per-game registry changes and global layer references retain recovery evidence
-before mutation. Settings, profiles, own-FG recipes and tune histories use the
-shared profile mutation lock. Runtime detection distinguishes an actual
-upscaling integration from generic backend/frame-generation files.
+- **Every write goes through recovery.** Files are staged, compared by hash and swapped in; the original is copied and checked first; a record is saved before each step, and a failure rolls back. Upstream's newer routes and options were moved onto the same helpers.
+- **Ownership is proven, not assumed.** Uninstall removes a file only while it still is the file that was installed. Files changed later are kept beside the restored original. Without a record nothing is guessed: files are left for you to review.
+- **Downloads are bound to their source.** A cached package is used only when it came from the address it is asked for and still has its recorded hash. Sizes, redirects, archive contents and unpack time are limited.
+- **DLSS files and neural rendering are separate jobs.** The pinned list of publisher builds and its live check are this project's own.
+- **Registry and driver changes are recorded** with the value they replaced, and taken back only while the value is still the one written here.
+- **Anti-cheat games are held back**, in the window and on the command line.
+- **Nothing is shared with Autopilot** at run time: profile, cache, log, mutex and updater are separate, and its settings are neither read nor changed. The names of the record and backup files in a game folder are the same, so an installation made with Autopilot is recognised. Autopilot does not know this app's locks; do not run both on one game.
 
-Reporting now redacts common private values before preparing a GitHub issue
-form. Opening that browser URL transmits its prefilled details to GitHub;
-publication requires submission. Review remains necessary because arbitrary
-free text cannot be guaranteed anonymous. Automatic community-result downloads
-remain disabled.
+## Left out on purpose
 
-The upstream tests under `tests/` are retained as reference and adapted to portable
-source paths. `test_scan.py` and `test_reshade_ini.py` run offline; the large
-`test_all.py`, `test_install.py` and `test_clean_machine.py` suites also include
-upstream-specific source assertions, downloads, and optional native fixtures and
-are not substitutes for actual in-game validation.
+- Screen capture, clips, streaming, mirroring, share cards, and video and image processing.
+- The Steam Deck and Linux parts and the separate Rust window.
 
-Run from source: `python app/dlss5_aio.py`. Build: `python -m PyInstaller app/aio.spec`.
-Offline fork tests: `python -m unittest discover -s app/tests -p "test_aio_*.py"`.
-Local log: `%LOCALAPPDATA%\dlss5-aio\aio.log`.
-Use `--debug` or `DLSS5_AIO_DEBUG=1` to include resolved preferences in the log.
+## What it still reads from upstream
+
+The library can show what worked for other people. That comes from the public results list in the
+DLSS5-Autopilot repository, a file read without sending anything about you. **view > read what worked
+for others** turns it off. Results you report go to this repository's issue tracker, and only when
+you submit the form.
+
+## The in-game probe
+
+`probe/` is upstream's ReShade add-on under this app's name, without the clip recorder. It is
+compiled during the release build and never committed as a binary. Its sources and headers are
+listed in [probe/README.md](https://github.com/SenjuWoo/dlss5-aio/blob/main/app/probe/README.md).
+
+## Tests
+
+`tests/test_all.py` is upstream's own suite, adapted to this fork. The files named
+`test_aio_*.py` are this project's. `python scripts/check.py` runs all of them offline.
+`test_install.py` and `test_clean_machine.py` download the real components and are run by hand.

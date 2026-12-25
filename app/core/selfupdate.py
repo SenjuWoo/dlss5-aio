@@ -8,7 +8,8 @@ next time the tool starts (settle()).
 
 Deliberately conservative:
   - the download is verified to be a real 64-bit PE of a sane size before
-    anything is replaced;
+    anything is replaced, and every file of it is checked again right before
+    the swap: it can lie in %TEMP% for hours until somebody presses restart;
   - the swap only happens after the user asks for it, never on its own;
   - nothing is deleted during the swap, only renamed; the old build goes
     only after the new one has come up once (settle()).
@@ -22,7 +23,6 @@ understood, so a copy from before the change can update itself.
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import shutil
@@ -31,14 +31,14 @@ import subprocess
 import sys
 import tempfile
 import time
-import zipfile
 from pathlib import Path
 
-from . import net, update
+from . import log, net, systools, update
 
 MIN_BYTES = 4 * 1024 * 1024          # a real one-file build is ~11 MB
 # PyInstaller's one-folder layout keeps the runtime beside the .exe here.
 INTERNAL = "_internal"
+CLI = "DLSS5-AIO-cli.cmd"
 
 
 class UpdateError(RuntimeError):
@@ -68,6 +68,15 @@ def _is_win64_pe(p: Path) -> bool:
 
 
 PREFIX = "dlss5-aio-update-"
+
+# {staged .exe: {file: SHA-256}} of what fetch() unpacked in this run.
+_STAGED: dict[Path, dict[str, str]] = {}
+
+
+def _files(exe: Path) -> dict[str, str]:
+    """{file: SHA-256} of a staged build: the .exe and all of _internal."""
+    inner = (p for p in (exe.parent / INTERNAL).rglob("*") if p.is_file())
+    return {p.relative_to(exe.parent).as_posix(): net.sha256(p) for p in (exe, *inner)}
 
 
 def fetch(progress=None) -> Path:
@@ -117,18 +126,30 @@ def _fetch(workdir: Path, progress=None) -> Path:
         raise UpdateError("The release has no SHA256SUMS.txt; refusing an unverified update.")
     if not zip_url and not exe_url:
         raise UpdateError("The release has no downloadable build.")
+    if update._parse(tag) <= update._parse(update.VERSION):
+        raise UpdateError(f"The latest release ({tag}) is not newer than this version "
+                          f"({update.VERSION}); nothing was downloaded.")
     try:
         sums = net.fetch_text(sums_url).decode("utf8", "strict")
     except Exception as e:
         raise UpdateError(f"Could not read SHA256SUMS.txt ({e}); refusing an unverified update.") from e
     tag = re.sub(r"[^A-Za-z0-9._-]", "_", tag)
 
+    # The published hash goes with the download: a copy in the cache that does
+    # not have it, damaged or from a tag that was rebuilt, is fetched again.
     if zip_url:
-        z = net.download(zip_url, f"update-{tag}.zip", progress=progress)
         # One-folder updates load native DLLs too: authenticate the whole archive.
         expected_archive = _expected_hash(sums, zipped_asset["name"])
-        if not expected_archive or net.sha256(z) != expected_archive:
+        if not expected_archive:
+            raise UpdateError("SHA256SUMS.txt does not list the release archive; refusing it.")
+        try:
+            z = net.download(zip_url, f"update-{tag}.zip", progress=progress,
+                             expected_sha256=expected_archive)
+        except net.HashMismatch as e:
+            raise UpdateError(f"The release archive does not match SHA256SUMS.txt; refusing it. ({e})") from e
+        if net.sha256(z) != expected_archive:
             raise UpdateError("The release archive does not match SHA256SUMS.txt; refusing it.")
+        import zipfile
         with zipfile.ZipFile(z) as arc:
             names = [info.filename for info in net.zip_entries(arc)]
             executables = [n for n in names
@@ -162,12 +183,15 @@ def _fetch(workdir: Path, progress=None) -> Path:
                 out = workdir / Path(member).name
                 with arc.open(member) as src, open(out, "wb") as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
-    elif exe_url:
-        got = net.download(exe_url, f"update-{tag}.exe", progress=progress)
+    else:
+        try:
+            got = net.download(exe_url, f"update-{tag}.exe", progress=progress,
+                               expected_sha256=_expected_hash(sums, "DLSS5-AIO.exe") or "")
+        except net.HashMismatch as e:
+            raise UpdateError(f"The downloaded build does not match SHA256SUMS.txt - "
+                              f"refusing to install it. ({e})") from e
         out = workdir / got.name
         out.write_bytes(got.read_bytes())
-    else:
-        raise UpdateError("The release has no downloadable build.")
 
     # A one-folder build keeps its bulk in _internal; the exe alone is the
     # bootloader plus the app, a couple of MB. Judge the whole download.
@@ -182,16 +206,16 @@ def _fetch(workdir: Path, progress=None) -> Path:
         raise UpdateError("The downloaded file is not a 64-bit Windows "
                           "executable - refusing to install it.")
     # A fork release must publish an exact executable checksum before it can run.
-    if sums_url:
-        want = _expected_hash(sums, "DLSS5-AIO.exe")
-        if not want:
-            raise UpdateError("SHA256SUMS.txt does not list DLSS5-AIO.exe "
-                              "- refusing to install an unverified build.")
-        have = _sha256(out)
-        if have != want:
-            raise UpdateError(f"The downloaded build does not match the hash "
-                              f"GitHub published ({have[:12]}... vs "
-                              f"{want[:12]}...) - refusing to install it.")
+    want = _expected_hash(sums, "DLSS5-AIO.exe")
+    if not want:
+        raise UpdateError("SHA256SUMS.txt does not list DLSS5-AIO.exe "
+                          "- refusing to install an unverified build.")
+    have = net.sha256(out)
+    if have != want:
+        raise UpdateError(f"The downloaded build does not match the hash "
+                          f"GitHub published ({have[:12]}... vs "
+                          f"{want[:12]}...) - refusing to install it.")
+    _STAGED[out] = _files(out)
     return out
 
 
@@ -208,19 +232,15 @@ def _expected_hash(sums: str, name: str) -> str | None:
     return found[0] if found else None
 
 
-def _sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def swap_script(current: Path, new_exe: Path) -> str:
+def swap_script(current: Path, new_exe: Path, pid: int = 0) -> str:
     """The batch file that replaces `current` with `new_exe` once we exit.
 
     ping is the portable way to wait a moment in a .bat; the loop retries
-    while the old process still holds the file handle. When the new build
+    while the old process still holds the file handle. Windows lets a running
+    .exe be renamed, so that alone does not wait for it: `pid` is waited for
+    first, or the folder beside it is still in use and the swap is undone.
+    Nobody sees this script's console, so what went wrong is added to the
+    log, and whatever build is in place afterwards is started. When the new build
     brings an _internal folder, the folder is swapped the same way - the old
     one kept as _internal.old beside the .old.exe, so the pair can be put
     back by hand.
@@ -231,21 +251,37 @@ def swap_script(current: Path, new_exe: Path) -> str:
     # Batch expands percent variables even inside quotes; these are literal paths.
     def literal(path):
         return str(path).replace("%", "%%")
+    def note(text):
+        return f'>>"%LOG%" echo %DATE% %TIME% warn  update: {text}'
     lines = [
         "@echo off",
         "chcp 65001 >nul",
         "setlocal DisableDelayedExpansion",
+        'set "SELF=%~f0"',
+        # cmd looks for ping, xcopy and the rest in the current folder first,
+        # and that is %TEMP%
+        f'cd /d "{literal(systools.system_folder())}"',
+        f'set "LOG={literal(log.path())}"',
         f'set "TARGET={literal(current)}"',
         f'set "SOURCE={literal(new_exe)}"',
         f'set "BACKUP={literal(old)}"',
+    ]
+    if pid:
+        lines += [
+            "for /L %%i in (1,1,60) do (",
+            f'  tasklist /fi "PID eq {int(pid)}" /nh 2>nul | find "{int(pid)}" >nul || goto exited',
+            "  ping -n 2 127.0.0.1 >nul",
+            ")",
+            ":exited",
+        ]
+    lines += [
         "for /L %%i in (1,1,30) do (",
         "  ping -n 2 127.0.0.1 >nul",
         '  if exist "%BACKUP%" del /q "%BACKUP%" >nul 2>&1',
         '  move /y "%TARGET%" "%BACKUP%" >nul 2>&1 && goto swap',
         ")",
-        "echo Could not replace the executable; it is still running.",
-        "pause",
-        "exit /b 1",
+        note("the program file is still in use; the installed build stays."),
+        "goto start",
         ":swap",
     ]
     if new_int.is_dir():
@@ -258,10 +294,11 @@ def swap_script(current: Path, new_exe: Path) -> str:
         lines += [
             f'if exist "{literal(old_int)}" rmdir /s /q "{literal(old_int)}" >nul 2>&1',
             f'if exist "{literal(old_int)}" goto restoreexe',
-            f'if exist "{literal(cur_int)}" move /y "{literal(cur_int)}" "{literal(old_int)}" >nul 2>&1',
+            "for /L %%i in (1,1,10) do if exist \"" + literal(cur_int) + "\" ("
+            f'move /y "{literal(cur_int)}" "{literal(old_int)}" >nul 2>&1 || ping -n 2 127.0.0.1 >nul)',
             f'if exist "{literal(cur_int)}" goto restoreexe',
             f'xcopy "{literal(new_int)}" "{literal(cur_int)}\\" /E /I /Q /Y /H >nul 2>&1',
-            f'if errorlevel 1 goto rollback',
+            'if errorlevel 1 goto rollback',
             f'if not exist "{literal(cur_int)}\\*" goto rollback',
             'copy /y "%SOURCE%" "%TARGET%" >nul 2>&1',
             'if errorlevel 1 goto rollback',
@@ -276,7 +313,7 @@ def swap_script(current: Path, new_exe: Path) -> str:
             ':restoreexe',
             'if exist "%TARGET%" del /q "%TARGET%" >nul 2>&1',
             'move /y "%BACKUP%" "%TARGET%" >nul 2>&1',
-            'echo The update could not be applied; the previous build was restored.',
+            note("it could not be applied; the previous build was restored."),
             ':done',
         ]
     else:
@@ -290,7 +327,7 @@ def swap_script(current: Path, new_exe: Path) -> str:
             ':rollback',
             'if exist "%TARGET%" del /q "%TARGET%" >nul 2>&1',
             'move /y "%BACKUP%" "%TARGET%" >nul 2>&1',
-            'echo The update could not be applied; the previous build was restored.',
+            note("it could not be applied; the previous build was restored."),
             ':done',
         ]
     if new_exe.parent.name.startswith(PREFIX):
@@ -298,13 +335,15 @@ def swap_script(current: Path, new_exe: Path) -> str:
         # nothing else, so a folder that still holds anything stays.
         lines.append(f'rmdir "{literal(new_exe.parent)}" >nul 2>&1')
     lines += [
+        ":start",
         # The new build must start as a fresh top-level process, not as a
         # child of the onefile bootloader we were: without this its own
         # bootloader sees our _PYI_* variables and dies with "failed to
         # obtain executable path for parent process" (#136).
         'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
+        f'cd /d "{literal(current.parent)}"',
         'start "" "%TARGET%"',
-        'del /q "%~f0" >nul 2>&1',
+        'del /q "%SELF%" >nul 2>&1',
     ]
     return "\r\n".join(lines) + "\r\n"
 
@@ -335,6 +374,19 @@ def old_build(current: Path) -> tuple[Path, Path]:
     return current.with_suffix(".old.exe"), current.parent / (INTERNAL + ".old")
 
 
+def command_file(current: Path) -> None:
+    """The command-line starter beside the program, which an update from 2.2.5
+    does not bring: that one swapped the program and _internal only."""
+    source = Path(getattr(sys, "_MEIPASS", "")) / CLI
+    target = current.with_name(CLI)
+    if current.name.lower() != "dlss5-aio.exe" or target.exists() or not source.is_file():
+        return
+    try:
+        shutil.copyfile(source, target)
+    except OSError as error:
+        log.write(f"{CLI} could not be written beside the program: {error}", "warn")
+
+
 def settle(version: str = "") -> list[Path]:
     """Remove the previous build once this one has proved it starts (#450).
 
@@ -351,6 +403,7 @@ def settle(version: str = "") -> list[Path]:
     current = running_exe()
     if current is None:
         return []
+    command_file(current)
     version = version or update.VERSION
     if prefs.get(SETTLED) != version:
         prefs.set_(SETTLED, version)
@@ -380,20 +433,35 @@ def apply_and_restart(new_exe: Path) -> None:
     if current is None:
         raise UpdateError("Running from source, not a built executable - "
                           "nothing to replace.")
-    if not Path(new_exe).is_file():
+    new_exe = Path(new_exe)
+    if not new_exe.is_file():
         # Staged more than a day ago and cleared since by another copy of
         # the tool (_prune_old_staging): say so, rather than restart into the
         # old build without a word.
         raise UpdateError("The downloaded update is no longer there - press "
                           "update again to fetch it.")
+    if new_exe in _STAGED and _files(new_exe) != _STAGED[new_exe]:
+        # A cleaner or an antivirus took a file out, or something wrote into
+        # it. The whole copy goes, so that the next press fetches a new one.
+        shutil.rmtree(new_exe.parent, ignore_errors=True)
+        raise UpdateError("The downloaded update was changed after it was checked, "
+                          "so it was not installed - press update again to fetch it.")
 
-    bat = Path(tempfile.gettempdir()) / "dlss5-aio-update.bat"
-    bat.write_text(swap_script(current, new_exe), encoding="utf8")
+    # A name of its own: cmd reads a batch file as it runs, so a second copy
+    # of the tool must not write over the one a first copy is waiting in, and
+    # nothing else can have put a file there beforehand.
+    fd, name = tempfile.mkstemp(prefix=PREFIX, suffix=".bat")
+    bat = Path(name)
+    # Bytes: text mode would turn the script's CRLF into CR CR LF.
+    with os.fdopen(fd, "wb") as f:
+        f.write(swap_script(current, new_exe, os.getpid()).encode("utf8"))
 
-    creation = 0x00000008 | 0x08000000        # DETACHED_PROCESS | NO_WINDOW
-    command = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "cmd.exe"
+    # CREATE_NO_WINDOW alone: with DETACHED_PROCESS beside it Windows ignores
+    # it, cmd runs with no console, and every ping in the wait loop opened a
+    # visible window of its own
+    creation = 0x08000000                     # CREATE_NO_WINDOW
     # ".\" is required: current Windows builds no longer resolve a bare name from the cwd.
-    subprocess.Popen([str(command), "/d", "/c", ".\\" + bat.name], creationflags=creation,
-                     close_fds=True, cwd=str(Path(tempfile.gettempdir())),
+    subprocess.Popen([systools.system_tool("cmd"), "/d", "/c", ".\\" + bat.name], creationflags=creation,
+                     close_fds=True, cwd=str(bat.parent),
                      env=clean_env())
     os._exit(0)

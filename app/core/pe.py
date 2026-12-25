@@ -5,31 +5,51 @@ exactly what is read.
 """
 from __future__ import annotations
 
+import mmap
 import os
 import re
 import struct
-import time
+from collections.abc import Iterator
 from pathlib import Path
 
-from . import log
+from . import engineinfo, foldertree, log, systools
 
 PE_X64 = 0x8664
 PE_X86 = 0x014C
 
 # Helper programs to skip when looking for the actual game executable.
 _SKIP_PARTS = (
+    # srcds: Valve's dedicated server, in the root beside the game (2.0.9)
+    "srcds",
     "unins", "setup", "vcredist", "dxsetup", "dotnet", "prereq", "redist",
-    "crashhandler", "crashreport", "crashpad", "easyanticheat", "battleye",
+    "crashhandler", "crashreport", "crashpad", "bssndrpt", "easyanticheat", "battleye",
     "touchup", "installer", "activation", "cleanup", "helper", "webhelper",
     "unitycrashhandler", "ue4prereqsetup", "ue5prereqsetup", "epicwebhelper",
     # The feeder's 32-bit helper, which our own install puts under host64\.
     # Ranked above a 32-bit game executable it was taken for the game.
     "dlss5-feed-host",
+    # DLSSNR-AMD's NR Control probe, which the amd route puts under
+    # dlssnr-amd\ (pruned below as well).
+    "nr_present_probe",
     # Bonus apps shipped beside the game (#497: HCEDigitalExtrasApp-Win64-
     # Shipping.exe won the tie against the game) - the same names the
     # folder walk already prunes as directories.
     "digitalextras", "extrasapp", "artbook", "soundtrack",
+    # Unreal Engine's own tools, shipped beside some games (#1070: Enslaved
+    # was installed beside UnrealLightmass.exe and never loaded).
+    "lightmass", "shadercompileworker", "unrealfrontend", "unrealpak",
+    "unrealinsights", "swarmagent", "unrealversionselector", "unrealcefsubprocess",
+    # Bethesda's editor, larger than the SkyrimSE.exe beside it
+    "creationkit",
 )
+# Names that must match as a whole: as parts of a name they also sit in
+# Dispatcher.exe and in every Warhammer game. Patchers, the Source SDK's
+# compilers and viewers, and what tModLoader's start script uses.
+_SKIP_NAME = re.compile(
+    r"(?<!dis)patcher(32|64)?$"
+    r"|^(studiomdl|hammer|hammerplusplus|vbsp|vbspinfo|vrad|vvis|vtex|hlmv|hlfaceposer"
+    r"|bspzip|dmxconvert|mksheet|gmad|gmpublish|shadercompile|vpk"
+    r"|busybox(32|64)?|quickeditdisable)$")
 
 
 class PEError(Exception):
@@ -53,7 +73,7 @@ def file_version(path) -> str:
     try:
         import ctypes
         import ctypes.wintypes as w
-        ver = ctypes.WinDLL("version", use_last_error=True)
+        ver = ctypes.WinDLL(str(systools.system_folder() / "version.dll"), use_last_error=True)
         # Absolute, always: the version API opens the file through the DLL
         # loader, which resolves a relative path against the DLL search path,
         # not the working folder. The release's PyInstaller bootloader calls
@@ -224,6 +244,47 @@ def pe_imports(path: Path, delay: bool = False) -> list[str]:
         return []
 
 
+def _imported_functions(path: Path, dll: str) -> set[str]:
+    """What the executable takes by name from one DLL, per its import table;
+    empty when that is nothing or the file cannot be read."""
+    out: set[str] = set()
+    try:
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as b:
+            pe = struct.unpack_from("<I", b, 0x3C)[0]
+            count, opt_size = (struct.unpack_from("<H", b, pe + at)[0] for at in (6, 20))
+            opt = pe + 24
+            wide = struct.unpack_from("<H", b, opt)[0] == 0x20B
+            sections = [struct.unpack_from("<4I", b, opt + opt_size + i * 40 + 8) for i in range(count)]
+
+            def off(rva: int) -> int:
+                for size, start, held, raw in sections:
+                    if start <= rva < start + max(size, held):
+                        return raw + rva - start
+                raise ValueError("points outside the file")
+
+            def text(at: int) -> str:
+                return b[at:b.find(b"\0", at, at + 512)].decode("ascii", "ignore")
+
+            at = off(struct.unpack_from("<I", b, opt + (120 if wide else 104))[0])
+            for _ in range(1024):
+                by_name, _, _, name, by_address = struct.unpack_from("<5I", b, at)
+                at += 20
+                if not name:
+                    break
+                if text(off(name)).lower() != dll:
+                    continue
+                thunk, step = off(by_name or by_address), 8 if wide else 4
+                for i in range(4096):
+                    entry = struct.unpack_from("<Q" if wide else "<I", b, thunk + i * step)[0]
+                    if not entry:
+                        break
+                    if not entry >> (step * 8 - 1):         # else by number
+                        out.add(text(off(entry) + 2))
+    except (OSError, ValueError, struct.error):
+        return set()
+    return out
+
+
 # API label -> the proxy DLL name ReShade is installed as
 API_PROXY = {
     "DX10": "dxgi.dll",
@@ -291,13 +352,18 @@ _OUR_ADDONS = ("dlss5-feed.addon64", "dlss5-feed.addon32", "dlss5-bridge.addon64
                # the feeder's own 64-bit helper mode (1.18.0-beta)
                "dlss5-feed-helper.addon64",
                # the old bridge's name, which an install of ours may still hold
-               "dlss5-dx11-bridge.addon64")
+               "dlss5-dx11-bridge.addon64",
+               # the amd route's DLSSNR-AMD add-on
+               "dlssnr_amd.addon64", "dlssnr_amd.addon32",
+               # the in-game probe every ReShade route installs (3.0)
+               "dlss5-probe.addon64", "dlss5-probe.addon32")
 # "dlss" covers dlssg/dlssd, "ngx" covers nvngx
 _NGX_ADDON_WORDS = ("dlss", "ngx", "swapper")
 _FOREIGN_NGX_FILES = ("optiscaler.ini", "nvngx.ini", "fakenvapi.ini", "dlss-enabler.dll",
                       "dlss-enabler-upscaler.dll", "nvngx-wrapper.dll",
                       "dlssg_to_fsr3_amd_is_better.dll", "dlssg_to_fsr3.ini",
-                      "nvngx.dll_dlssnr.dll", "dlssg_sm86.ini", "nvngx_dlssnr.ini")
+                      "nvngx.dll_dlssnr.dll", "dlssg_sm86.ini", "nvngx_dlssnr.ini",
+                      "gitc-uplift-helper64.exe", "uplift-helper64.exe")
 
 
 def _foreign_ngx(names: set[str]) -> str:
@@ -309,6 +375,132 @@ def _foreign_ngx(names: set[str]) -> str:
                 and any(w in n for w in _NGX_ADDON_WORDS):
             return n
     return ""
+
+
+# ClarkCheekyKent/CheekyFoveatedDLSS (GPL-3.0, read through 2026-12-13): foveated DLSS SR, and optionally its own
+# DLSS-NR, hooked into the game's DLSS calls. Its default loader is a
+# dxgi.dll with no version resource and no "ReShade" string, so nothing else
+# here recognises it; the two strings below sit in both of its loaders
+# (dxgi.dll and the alternative version.dll). Its dxgi.dll forwards through a
+# dxgi2.dll beside it - the documented way to run another dxgi mod with it -
+# so a ReShade dxgi2.dll there is a deliberate chain, not leftovers.
+# Never taken as the game, never deleted or overwritten: named, and the
+# install stops before its first write (refuse before the first write).
+CHEEKY = "CheekyFoveatedDLSS"
+CHEEKY_HOST = CHEEKY + "\\CheekyFoveatedDLSSHost.dll"
+CHEEKY_INI = CHEEKY + "\\CheekyFoveatedDLSS.ini"
+CHEEKY_MARKS = (b"CheekyHost_Start", b"CheekyBootstrap_Status")
+CHEEKY_LOADERS = ("dxgi.dll", "version.dll")
+CHEEKY_CHAIN = "dxgi2.dll"
+# Its loaders are about 500 KB; anything far larger is not one.
+CHEEKY_LOADER_MAX = 8 * 1024 * 1024
+# The rest of its marks, in order of certainty: the loader's log, the
+# Vulkan layer beside the exe, the pre-0.7.0 ReShade add-on, and the
+# OptiScaler ASI package (OptiScaler's default plugins folder, inside our
+# OptiScaler folder or beside a user's).
+CHEEKY_OTHER = ("CheekyFoveatedDLSS-Loader.log", "CheekyVulkanLayer.dll",
+                "CheekyFoveatedDLSS.addon64",
+                "OptiScaler\\plugins\\CheekyFoveatedDLSS.asi",
+                "plugins\\CheekyFoveatedDLSS.asi")
+_CHEEKY_INI_MAX = 1024 * 1024
+
+
+def _cheeky_loader(p: Path) -> bool:
+    """Is this dxgi.dll / version.dll CheekyFoveatedDLSS's loader?"""
+    try:
+        if not p.is_file() or p.stat().st_size > CHEEKY_LOADER_MAX:
+            return False
+        data = p.read_bytes()
+    except OSError:
+        return False
+    return any(m in data for m in CHEEKY_MARKS)
+
+
+def cheeky_files(folder: Path) -> list[str]:
+    """CheekyFoveatedDLSS's files in a game folder, most certain first, or []."""
+    folder = Path(folder)
+    out: list[str] = []
+    for rel in (CHEEKY_HOST, CHEEKY_INI):
+        if (folder / rel).is_file():
+            out.append(rel)
+    for n in CHEEKY_LOADERS:
+        if _cheeky_loader(folder / n):
+            out.append(n)
+    for rel in CHEEKY_OTHER:
+        if (folder / rel).is_file():
+            out.append(rel)
+    return out
+
+
+def cheeky_keep(folder: Path) -> list[str]:
+    """Files an install must neither overwrite nor delete: Cheeky's loaders,
+    and the dxgi2.dll its dxgi.dll chains to."""
+    folder = Path(folder)
+    keep = [n for n in CHEEKY_LOADERS if _cheeky_loader(folder / n)]
+    if "dxgi.dll" in keep and (folder / CHEEKY_CHAIN).is_file():
+        keep.append(CHEEKY_CHAIN)
+    return keep
+
+
+def cheeky_nr(folder: Path) -> str:
+    """"on" / "off" from its own ini's NrEnabled, "" when it does not say.
+
+    The F8 overlay writes this file while the game runs (a foreign writer),
+    so it is read as text, line by line, and anything odd is "".
+    """
+    p = Path(folder) / CHEEKY_INI
+    try:
+        if not p.is_file() or p.stat().st_size > _CHEEKY_INI_MAX:
+            return ""
+        text = p.read_bytes().decode("utf-8-sig", errors="replace")
+    except OSError:
+        return ""
+    sect, val = "", ""
+    for line in text.splitlines():
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            sect = t[1:-1].strip().lower()
+            continue
+        if sect != CHEEKY.lower() or "=" not in t:
+            continue
+        k, v = t.split("=", 1)
+        if k.strip().lower() == "nrenabled":
+            val = "on" if v.strip().lower() in ("1", "true", "yes", "on") else "off"
+    return val
+
+
+def cheeky_warning(folder: Path) -> str:
+    """One sentence for the folder-conflict list, or "" when it is not here."""
+    files = cheeky_files(folder)
+    if not files:
+        return ""
+    nr = cheeky_nr(folder)
+    keep = cheeky_keep(folder)
+    s = (f"CheekyFoveatedDLSS shares this folder ({', '.join(files[:3])}): it "
+         f"hooks the game's own DLSS calls")
+    if nr == "on":
+        s += (", and its own NR is on (NrEnabled=1) - with a DLSS 5 route as "
+              "well the frame gets two NR passes; switch one off (F8 in the "
+              "game, or NrEnabled=0 in " + CHEEKY_INI + ")")
+    elif nr == "":
+        s += "; if its NR is switched on, a DLSS 5 route as well gives two NR passes"
+    if keep:
+        s += f". Its {' and '.join(keep)} stay as they are"
+    return s + "."
+
+
+def cheeky_refusal(folder: Path, names) -> str:
+    """Why an install that writes or removes any of `names` (file names in
+    the folder) must stop before its first write, or ""."""
+    keep = {k.lower() for k in cheeky_keep(folder)}
+    hit = [str(n) for n in names if str(n).lower() in keep]
+    if not hit:
+        return ""
+    return (f"{hit[0]} in this folder belongs to CheekyFoveatedDLSS"
+            + (" (chained behind its dxgi.dll)" if hit[0].lower() == CHEEKY_CHAIN else
+               " (its loader)")
+            + " - nothing was changed. Pick another proxy name for this route, "
+              "or remove CheekyFoveatedDLSS first.")
 
 
 def _ships_dlss(folder: Path, bits: int | None = None) -> str:
@@ -378,8 +570,35 @@ def detect_api(path: Path) -> tuple[str, str]:
     return api, why
 
 
+# amd_fidelityfx_vk.dll, amd_fidelityfx_upscaler_vk.dll, ffx_fsr2_api_vk_x64.dll
+_VULKAN_FSR = re.compile(r"(amd_fidelityfx|ffx_)\w*_vk(_x64)?\.dll")
+
+
+def _promoted(folder: Path, why: str) -> tuple[str, str]:
+    """DX12 for a game whose DLSS files say it is no older API - or Vulkan.
+
+    Frame Generation runs on Vulkan as well: No Man's Sky ships it with the
+    Vulkan build of FSR and nothing for Direct3D 12. Deadlock ships that
+    build too, for its second renderer, so this is asked only here.
+    """
+    try:
+        names = {f.name.lower() for f in folder.iterdir() if f.is_file()} - _ours_in(folder)
+    except OSError:
+        names = set()
+    vulkan = sorted(n for n in names if _VULKAN_FSR.fullmatch(n))
+    if vulkan and not any("dx12" in n and n.endswith(".dll") for n in names) \
+            and not (folder / "D3D12" / "D3D12Core.dll").is_file():
+        return "Vulkan", (f"ships DLSS and the Vulkan build of FSR ({vulkan[0]}), and "
+                          f"nothing for Direct3D 12")
+    return "DX12", why
+
+
 def _detect_api(path: Path) -> tuple[str, str]:
     """Return (api_label, reason).
+
+    A Unity game is asked first, because its settings name the API while its
+    files mislead: Unity 5 imports opengl32.dll, and Unity 6 ships
+    D3D12Core.dll whatever the game draws with.
 
     Order matters. Many Unreal games run on DX12 yet statically link
     opengl32.dll for unrelated reasons (e.g. Hell is Us, Fatekeeper - both
@@ -392,6 +611,9 @@ def _detect_api(path: Path) -> tuple[str, str]:
     SDK folder or DLSS Frame Generation/Ray Reconstruction promotes the
     label even without a static d3d12.dll import.
     """
+    unity = _unity_api(path)
+    if unity:
+        return unity
     imports = pe_imports(path)
     has = lambda d: any(d in i for i in imports)
     # Every promotion below reads files beside the exe, and a folder holding
@@ -406,9 +628,14 @@ def _detect_api(path: Path) -> tuple[str, str]:
         return "DX12", "imports d3d12.dll statically"
     if has("d3d11.dll"):
         if _has_d3d12_agility_sdk(path.parent, bits):
-            return ("DX12", "imports d3d11.dll, but ships a D3D12 Agility SDK "
-                            "or DLSS Frame Generation/Ray Reconstruction - "
-                            "the real renderer is D3D12")
+            return _promoted(path.parent, "imports d3d11.dll, but ships a D3D12 Agility "
+                             "SDK or DLSS Frame Generation/Ray Reconstruction - "
+                             "the real renderer is D3D12")
+        plug = _unreal_dx12_plugin(path, bits)
+        if plug:
+            return ("DX12", f"imports d3d11.dll, but its Unreal plugins ship "
+                            f"{plug} (DLSS Frame Generation/Ray Reconstruction "
+                            f"run on D3D12 only) - the real renderer is D3D12")
         return "DX11", "imports d3d11.dll statically"
     if has("d3d10.dll") or has("d3d10_1.dll") or has("d3d10core.dll"):
         # DX10 is DXGI-based, so ReShade still installs as dxgi.dll. Only
@@ -439,10 +666,10 @@ def _detect_api(path: Path) -> tuple[str, str]:
         # called DirectX 9.
         modern = _ships_dlss(path.parent, bits)
         if modern:
-            return ("DX12", f"imports d3d9.dll, but ships {modern} - the "
-                            f"renderer is D3D12 or Vulkan, not DirectX 9. "
-                            f"If the game is set to Vulkan, pick that in "
-                            f"the settings before installing")
+            return _promoted(path.parent, f"imports d3d9.dll, but ships {modern} - the "
+                             f"renderer is D3D12 or Vulkan, not DirectX 9. "
+                             f"If the game is set to Vulkan, pick that in "
+                             f"the settings before installing")
         if _has_d3d12_agility_sdk(path.parent, bits):
             return ("DX12", "imports d3d9.dll, but ships a D3D12 Agility SDK "
                             "- the renderer is D3D12, not DirectX 9")
@@ -476,8 +703,11 @@ def _detect_api(path: Path) -> tuple[str, str]:
             name, where = _runtime_graphics(path)
             label = {"DX12": "Direct3D 12", "DX11": "Direct3D 11"}
             # "named in the exe" is a string; an engine's marker file or
-            # another DLL's import table is a record. Only records count.
-            strong = where != "named in the exe"
+            # another DLL's import table is a record. Only records count -
+            # unless d3d9.dll is there for debug markers alone: GTA V takes
+            # D3DPERF_BeginEvent and D3DPERF_EndEvent from it and cannot make
+            # a Direct3D 9 device, so what it names is the renderer.
+            strong = where != "named in the exe" or _marks_only(path)
             if strong and name in ("d3d12.dll", "d3d11.dll"):
                 api = _RUNTIME_API[name]
                 return (api, f"imports d3d9.dll, but {name} is the one it "
@@ -492,9 +722,9 @@ def _detect_api(path: Path) -> tuple[str, str]:
         # an executable that imports it and nothing newer draws with it.
         return "DX8", "imports d3d8.dll, no DXGI"
     if _has_d3d12_agility_sdk(path.parent, bits):
-        return ("DX12", "no graphics DLL imported statically, but ships a "
-                        "D3D12 Agility SDK or DLSS Frame Generation/Ray "
-                        "Reconstruction - the real renderer is D3D12")
+        return _promoted(path.parent, "no graphics DLL imported statically, but ships a "
+                         "D3D12 Agility SDK or DLSS Frame Generation/Ray "
+                         "Reconstruction - the real renderer is D3D12")
     # No static graphics import at all: the engine LoadLibrary()s its
     # renderer (Chrome Engine's Call of Juarez: Gunslinger names d3d9.dll in
     # the exe and imports nothing - issue #31). The name it will load is
@@ -539,6 +769,8 @@ _NOT_THE_GAME = set(_RUNTIME_API) | {
     "amd_fidelityfx_loader_dx12.dll",
     "ffx_fsr2_api_x64.dll", "ffx_fsr2_api_dx12_x64.dll", "ffx_fsr2_api_vk_x64.dll",
     "ffx_fsr3upscaler_x64.dll", "ffx_backend_dx12_x64.dll", "ffx_backend_vk_x64.dll",
+    # CheekyFoveatedDLSS (a foreign mod's files are never game evidence either)
+    "cheekyvulkanlayer.dll", "cheekyfoveateddlsshost.dll", "cheekyfoveateddlssruntime.dll",
 }
 # Middleware that names every graphics API it instruments, whichever one the
 # game uses. NVIDIA's Aftermath crash library names d3d12.dll and dxgi.dll in
@@ -549,7 +781,16 @@ _NAMES_EVERY_API = {
     "gfsdk_aftermath_lib.x64.dll", "gfsdk_aftermath_lib.dll",
     "amd_ags_x64.dll", "amd_ags_x86.dll", "eossdk-win64-shipping.dll",
     "eossdk-win32-shipping.dll",
+    # Libraries that can draw with any of them: SDL2 beside Noita, an OpenGL
+    # game, made it DX12, and libSkiaSharp a WPF program an OpenGL game.
+    "sdl2.dll", "sdl3.dll", "glfw3.dll", "libglesv2.dll", "libegl.dll", "libcef.dll",
+    "libskiasharp.dll", "qt5gui.dll", "qt6gui.dll", "fna3d.dll",
 }
+# The same, for names that carry a version: D3DX9 names d3d10.dll (beside
+# Terraria, which is DirectX 9), FFmpeg every decoder there is.
+_NAMES_EVERY_API_RE = re.compile(
+    r"(d3dx(9|10|11)(d?_\d+)?|d3dcompiler_\d+|d3dcsx_\d+"
+    r"|(lib)?av(codec|device|filter|format|util)-\d+)\.dll")
 
 
 def _ours_in(folder: Path) -> set[str]:
@@ -564,28 +805,69 @@ def _ours_in(folder: Path) -> set[str]:
         return set()
 
 
+_CHUNK = 256 * 1024
+_OVERLAP = 64           # longer than any name looked for, in UTF-16
+
+
+def _pieces(path: Path) -> Iterator[bytearray]:
+    """The file in pieces, each starting with the end of the one before it, so
+    a name on a border is whole in one of them. Nothing for a huge file."""
+    if path.stat().st_size > _RUNTIME_SCAN_MAX:
+        return
+    buf = bytearray(_OVERLAP + _CHUNK)
+    with open(path, "rb", buffering=0) as f:
+        while n := f.readinto(memoryview(buf)[_OVERLAP:]):
+            yield buf[:_OVERLAP + n]
+            buf[:_OVERLAP] = buf[n:n + _OVERLAP]
+
+
+# (what every name ends in, all the names, name by name), ANSI and UTF-16
+_NAMED = tuple((".dll".encode(enc), tuple(n.encode(enc) for n in _RUNTIME_API),
+                tuple((n, n.encode(enc)) for n in _RUNTIME_API))
+               for enc in ("ascii", "utf-16-le"))
+
+
 def _names_in(path: Path) -> set[str]:
-    """Which graphics DLL names the file mentions (ANSI or UTF-16)."""
+    """Which graphics DLL names the file mentions (ANSI or UTF-16).
+
+    One search for ".dll" and a look at what stands before it: a search per
+    name went over a 290 MB executable sixteen times.
+    """
     found: set[str] = set()
-    needles = {n: (n.encode(), n.encode("utf-16-le")) for n in _RUNTIME_API}
     try:
-        size = path.stat().st_size
-        if size > _RUNTIME_SCAN_MAX:
-            return found
-        with open(path, "rb") as f:
-            tail = b""
-            while True:
-                chunk = f.read(4 * 1024 * 1024)
-                if not chunk:
-                    break
-                low = (tail + chunk).lower()
-                for n, (a, u) in needles.items():
-                    if n not in found and (a in low or u in low):
-                        found.add(n)
-                tail = chunk[-64:]
+        for piece in _pieces(path):
+            low = piece.lower()
+            for ending, every, names in _NAMED:
+                at = low.find(ending)
+                while at >= 0:
+                    end = at + len(ending)
+                    if low.endswith(every, 0, end):
+                        found.update(n for n, raw in names if low.endswith(raw, 0, end))
+                    at = low.find(ending, end)
+            if len(found) == len(_RUNTIME_API):
+                break
     except OSError:
         pass
     return found
+
+
+def _words_in(path: Path, *words: bytes) -> set[bytes]:
+    """Which of these texts (shorter than _OVERLAP) are in the file."""
+    found: set[bytes] = set()
+    try:
+        for piece in _pieces(path):
+            found.update(w for w in words if w in piece)
+            if len(found) == len(words):
+                break
+    except OSError:
+        pass
+    return found
+
+
+def _marks_only(exe: Path) -> bool:
+    """Are the D3DPERF_* debug markers all that it takes from d3d9.dll?"""
+    taken = _imported_functions(exe, "d3d9.dll")
+    return bool(taken) and all(n.startswith("D3DPERF_") for n in taken)
 
 
 # An engine module beside the exe that settles the renderer by itself. Unity
@@ -600,6 +882,28 @@ _ENGINE_DEFAULT = {
                                 "on Windows unless the game is started with "
                                 "-force-d3d12, -force-vulkan or -force-glcore"),
 }
+# What engineinfo calls the APIs a Unity build lists, in this file's labels.
+_UNITY_LABELS = {"VULKAN": "Vulkan", "OPENGL": "OpenGL"}
+
+
+def _unity_api(exe: Path) -> tuple[str, str] | None:
+    """(api, reason) for a Unity game, from the settings it was built with."""
+    data = engineinfo.unity_data(exe)
+    if data is None:
+        return None
+    apis = engineinfo.unity_apis(exe)
+    if apis:
+        api = _UNITY_LABELS.get(apis[0], apis[0])
+        return api, (f"a Unity game built to draw with {api} first - unless it is "
+                     f"started with a -force option for another one")
+    # The settings are packed (data.unity3d). Frame Generation is the one
+    # file that has no use on Direct3D 11.
+    if any((data / "Plugins" / sub / "nvngx_dlssg.dll").is_file() for sub in ("", "x86_64")):
+        return "DX12", "a Unity game that ships DLSS Frame Generation - Direct3D 12"
+    return "DX11", ("a Unity game (its _Data folder is beside the exe) - Direct3D 11 on "
+                    "Windows unless it is started with a -force option for another one")
+
+
 # How many of the largest DLLs beside the exe get their strings read when
 # their import tables name no renderer either. An engine DLL of a few MB
 # that LoadLibrary()s its backend is the usual case.
@@ -620,6 +924,73 @@ _AMBIGUOUS = {"opengl32.dll", "vulkan-1.dll"}
 # never loads, and the report would have come back with no log at all.
 # Found by detect_check on an installed UE5 game (WARDOGS).
 _UNREAL_BIN = ("win64", "wingdk", "winarm64")
+
+
+def agility_unmet(exe: Path) -> str:
+    """Why no Direct3D 12 device can be made in this game's process, or "".
+
+    The game exports D3D12SDKVersion/D3D12SDKPath, there is no D3D12Core.dll
+    at that path, and Windows' own D3D12Core.dll is older than the version
+    asked for (#1035, AoE3DE: 4 and ".\\" on Windows 10). Any doubt is "".
+    """
+    try:
+        exe = Path(exe)
+        st = exe.stat()
+        key = (str(exe).lower(), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return ""
+    # preview asks on every redraw, on the Tk thread: read each exe once
+    if key not in _AGILITY_SEEN:
+        _AGILITY_SEEN[key] = _agility_unmet(exe)
+    return _AGILITY_SEEN[key]
+
+
+_AGILITY_SEEN: dict = {}
+
+
+def _agility_unmet(exe: Path) -> str:
+    try:
+        ver, sdk = agility_export(exe)
+        if not ver:
+            return ""
+        rel = (sdk or "").strip().strip("\\/") or "."
+        if (exe.parent / rel / "D3D12Core.dll").is_file():
+            return ""
+        sysdir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        have, _ = agility_export(sysdir / "D3D12Core.dll")
+        if have is None or have >= ver:
+            return ""
+        return (f"{exe.name} asks Windows for the Direct3D 12 Agility SDK "
+                f"version {ver} at '{sdk}', which it does not ship, and this "
+                f"Windows has version {have}.")
+    except Exception:
+        return ""
+
+
+# <group>/<vendor>/<plugin>/Binaries/ThirdParty/Win64, and two to spare
+_PLUGIN_DEPTH = 8
+_PLUGIN_SECONDS = 2.0
+_PLUGIN_PRUNE = {"content", "source", "resources", "shaders", "intermediate", "config"}
+
+
+def _unreal_dx12_plugin(exe: Path, bits: int | None = None) -> str:
+    """nvngx_dlssg/dlssd.dll in one of the game's Unreal plugins, or "".
+
+    Unreal keeps them under Plugins, not beside the exe, so
+    _has_d3d12_agility_sdk never saw them: Atomic Heart imports d3d11.dll,
+    draws with D3D12, and got the bridge (#1014). NVIDIA's own plugins sit in
+    Engine/Plugins/Runtime/Nvidia, a studio's copy anywhere under the
+    engine's or the project's Plugins."""
+    if not _is_unreal(exe):
+        return ""
+    for plugins in (exe.parents[3] / "Engine" / "Plugins", exe.parents[2] / "Plugins"):
+        for root, dirs, files in foldertree.Walk(plugins, depth=_PLUGIN_DEPTH, seconds=_PLUGIN_SECONDS):
+            dirs[:] = [d for d in dirs if d.lower() not in _PLUGIN_PRUNE]
+            for name in files:
+                if name.lower() in ("nvngx_dlssg.dll", "nvngx_dlssd.dll") \
+                        and _fits(Path(root, name), bits):
+                    return name.lower()
+    return ""
 
 
 def _is_unreal(exe: Path) -> bool:
@@ -739,6 +1110,9 @@ def _engine_default(exe: Path, names: dict[str, Path] | None = None) -> tuple[st
                      if p.suffix.lower() == ".dll"}
         except OSError:
             return None
+    unity = _unity_api(exe)
+    if unity:
+        return unity
     for n, hit in _ENGINE_DEFAULT.items():
         if n in names and names[n].is_file():
             return hit
@@ -755,6 +1129,70 @@ def _engine_default(exe: Path, names: dict[str, Path] | None = None) -> tuple[st
                         "opengl32 name such an executable carries is "
                         "Unreal's OpenGL RHI, which its Windows builds do "
                         "not use")
+    return (_source_renderer(exe) or _net_framework(exe, names)
+            or _chromium(exe, names) or _swtor(exe, names))
+
+
+# Valve's Source engines load the renderer by name from their own bin folder,
+# and the module says which it is: Garry's Mod and Titanfall 2 name no
+# graphics DLL anywhere in the exe. In the order they are preferred - Deadlock
+# ships a Vulkan renderer beside the Direct3D 11 one it starts with.
+_SOURCE_BINS = ("", "bin", "bin/x64_retail", "bin/win64", "bin/x64")
+_SOURCE_RENDERERS = (("rendersystemdx11.dll", "DX11"), ("materialsystem_dx11.dll", "DX11"),
+                     ("shaderapidx9.dll", "DX9"), ("rendersystemvulkan.dll", "Vulkan"))
+
+
+def _source_renderer(exe: Path) -> tuple[str, str] | None:
+    """(api, reason) for a game on one of Valve's Source engines, or None."""
+    for sub in _SOURCE_BINS:
+        for name, api in _SOURCE_RENDERERS:
+            if (exe.parent / sub / name).is_file():
+                return api, f"a Source engine game whose renderer is {(sub + '/' + name).lstrip('/')}"
+    return None
+
+
+def _net_framework(exe: Path, names: dict[str, Path]) -> tuple[str, str] | None:
+    """(api, reason) for an XNA, FNA or MonoGame game, or None.
+
+    The exe is .NET code and names no graphics DLL; the framework beside it
+    draws, and each build of one draws with one API.
+    """
+    host = exe.name.lower() == "dotnet.exe"     # tModLoader: <game>/dotnet/dotnet.exe
+    if host or "fna.dll" in names:
+        for native in ((exe.parent.parent / "Libraries" / "Native" / "Windows",) if host
+                       else (exe.parent, exe.parent / "x64")):
+            fna = native / "FNA3D.dll"
+            # Its newer driver picks Vulkan or Direct3D 12 by itself.
+            if "d3d11.dll" in _names_in(fna) and not _words_in(fna, b"SDLGPU"):
+                return "DX11", "an FNA game whose FNA3D.dll draws with Direct3D 11"
+        return None
+    if "monogame.framework.dll" in names:
+        if "sharpdx.direct3d11.dll" in names:
+            return "DX11", "a MonoGame game built for Direct3D 11 (SharpDX beside it)"
+        if "sdl2.dll" in names or (exe.parent / "x64" / "SDL2.dll").is_file():
+            return "OpenGL", "a MonoGame game built for OpenGL (SDL2 beside it)"
+        return None
+    if any(n.startswith("microsoft.xna.framework") for n in names) \
+            and "mscoree.dll" in pe_imports(exe):
+        return "DX9", "an XNA game (its framework beside a .NET exe) - Direct3D 9"
+    return None
+
+
+def _chromium(exe: Path, names: dict[str, Path]) -> tuple[str, str] | None:
+    """(api, reason) for a web game in Electron or NW.js, or None. Its exe
+    names every API there is."""
+    if (exe.parent / "resources" / "app.asar").is_file() or "nw.dll" in names:
+        return "DX11", ("a web game in a Chromium shell - it draws with Direct3D 11 in a "
+                        "separate process, so a route can load and still show nothing")
+    return None
+
+
+def _swtor(exe: Path, names: dict[str, Path]) -> tuple[str, str] | None:
+    """Star Wars: The Old Republic keeps two clients in one folder: swtor.exe
+    draws with DirectX 9, swtor_RC2.exe with 12, and both import d3d9.dll."""
+    if "engine.render.core2.platformpcdx12.dll" in names \
+            and "remoterenderer_rc2.dll" in pe_imports(exe):
+        return "DX12", "this is the game's DirectX 12 client (RemoteRenderer_RC2.dll)"
     return None
 
 
@@ -830,7 +1268,8 @@ def _unreal3_win32(exe: Path) -> tuple[str, str] | None:
 def _runtime_graphics(exe: Path) -> tuple[str, str]:
     """(dll name, where it was seen) for a renderer loaded at run time.
 
-    A known engine module beside the exe decides first. Then the exe's own
+    A known engine module beside the exe decides first, then a renderer the
+    exe delay-loads, which is a dependency on record. Then the exe's own
     strings: a Direct3D name there is taken as it stands (Call of Juarez:
     Gunslinger names d3d9.dll and nothing else - #31), because the DLLs
     beside a game mention renderers of their own (Bink, CEF, SDL name
@@ -850,7 +1289,14 @@ def _runtime_graphics(exe: Path) -> tuple[str, str]:
     engine = _engine_default(exe, names)
     if engine:
         return engine
+    delayed = pe_imports(exe, delay=True)
+    for n in ("d3d12.dll", "d3d11.dll"):
+        if n in delayed:
+            return n, "the exe delay-loads it"
     found = _names_in(exe)
+    if {"d3d12.dll", "d3d11.dll"} <= found and _words_in(
+            exe, b"D3D11CreateDevice", b"D3D12CreateDevice") == {b"D3D11CreateDevice"}:
+        found.discard("d3d12.dll")      # GTA V only looks whether Windows has it
     own = next((n for n in _RUNTIME_API if n in found), "")
     if own and own not in _AMBIGUOUS:
         return own, "named in the exe"
@@ -859,7 +1305,7 @@ def _runtime_graphics(exe: Path) -> tuple[str, str]:
         seen[own] = "named in the exe"
     ours = _NOT_THE_GAME | _NAMES_EVERY_API | _ours_in(exe.parent)
     sibs = sorted((p for n, p in names.items() if n not in ours
-                   and p.is_file()), key=lambda p: p.name.lower())[:60]
+                   and not _NAMES_EVERY_API_RE.fullmatch(n) and p.is_file()), key=lambda p: p.name.lower())[:60]
     for dll in sibs:
         for imp in pe_imports(dll):
             base = imp.rsplit("/", 1)[-1]
@@ -885,7 +1331,7 @@ def _runtime_graphics(exe: Path) -> tuple[str, str]:
 
 def looks_like_game(exe: Path) -> bool:
     low = exe.name.lower()
-    return not any(p in low for p in _SKIP_PARTS)
+    return not any(p in low for p in _SKIP_PARTS) and not _SKIP_NAME.search(exe.stem.lower())
 
 
 # Directories never worth descending into: redistributables, anti-cheat,
@@ -898,8 +1344,13 @@ _PRUNE_DIRS = {
     "crashreportclient", "epicwebhelper", "thirdparty", "steamvr", "openvr",
     "__installer", "dotnetfx", "movies", "content", "data", "assets", "textures",
     "host64",
+    # the amd route's runtime folder (about 3,000 files, one probe .exe)
+    "dlssnr-amd",
+    # the foveated route's folder (CheekyFoveatedDLSS host and runtime)
+    "cheekyfoveateddlss",
 }
-_MAX_DEPTH = 5
+# Epic installs Silver Palace's program six folders under the launcher's own.
+_MAX_DEPTH = 7
 
 
 # A scan must finish. The depth and the 400-executable cap below are not
@@ -911,31 +1362,40 @@ _WALK_DIRS = 6000
 _WALK_SECONDS = 6.0
 
 
-def _walk_exes(folder: Path, max_depth: int = _MAX_DEPTH) -> list[Path]:
-    """Walk the folder to a bounded depth collecting .exe files."""
+def _key(folder) -> str:
+    return os.path.normcase(os.path.abspath(folder))
+
+
+_cut: set[str] = set()          # folders whose last walk ran out of time
+
+
+def cut_short(folder) -> bool:
+    """Did the time run out on the last search of this folder? Then what was
+    found is what a slow or busy disk let it see, and worth another look with
+    more time; a limit on the count would only end it at the same place."""
+    return _key(folder) in _cut
+
+
+def _walk_exes(folder: Path, max_depth: int = _MAX_DEPTH,
+               seconds: float | None = None) -> list[Path]:
+    """The .exe files down to a bounded depth, the shallow ones first."""
     found: list[Path] = []
-    base_depth = len(folder.parts)
-    seen = 0
-    deadline = time.monotonic() + _WALK_SECONDS
-    for root, dirs, files in os.walk(folder, topdown=True):
-        rp = Path(root)
-        depth = len(rp.parts) - base_depth
-        if depth >= max_depth:
-            dirs[:] = []
-        else:
-            dirs[:] = [d for d in dirs if d.lower() not in _PRUNE_DIRS
-                       and not d.startswith(".")]
-        for f in files:
-            if f.lower().endswith(".exe"):
-                found.append(rp / f)
-        seen += 1
+    walk = foldertree.Walk(folder, depth=max_depth, folders=_WALK_DIRS,
+                           seconds=_WALK_SECONDS if seconds is None else seconds)
+    for root, dirs, files in walk:
+        dirs[:] = [d for d in dirs if d.lower() not in _PRUNE_DIRS and not d.startswith(".")]
+        found += [Path(root, f) for f in files if f.lower().endswith(".exe")]
         if len(found) > 400:      # don't get stuck in pathological trees
+            walk.enough()
             break
-        if seen >= _WALK_DIRS or (seen % 64 == 0
-                                  and time.monotonic() > deadline):
-            log.write(f"stopped looking for executables under {folder} after "
-                      f"{seen} folders - too big to search", "warn")
-            break
+    if walk.stopped != foldertree.COMPLETE:
+        why = {foldertree.TIME: "out of time", foldertree.FOLDERS: "too big to search"}
+        log.write(f"stopped looking for executables under {folder} after {walk.seen} "
+                  f"folders - {why.get(walk.stopped, 'enough of them')}", "warn")
+    if walk.stopped == foldertree.TIME:
+        _cut.add(_key(folder))
+    else:
+        _cut.discard(_key(folder))
     return found
 
 
@@ -948,6 +1408,18 @@ def _score(exe: Path, folder: Path) -> float:
     # Unreal's "-Shipping" suffix is the strongest signal
     if stem.endswith("-shipping") or "shipping" in stem:
         s += 1000
+    # An executable name resembling the folder's, or beginning like it:
+    # SkyrimSE in "Skyrim Special Edition", Koikatu in "Koikatsu". Half of
+    # the name at least, or SkyrimRuntimeSwapper would do as well.
+    fn = re.sub(r"[^a-z0-9]", "", folder.name.lower())
+    sn = re.sub(r"[^a-z0-9]", "", stem)
+    core = re.sub(r"[^a-z0-9]", "", _BITS_MARK.sub("", stem))   # BlackDesert64
+    named = bool(fn and sn) and (sn in fn or fn in sn or len(core) > 2 and core in fn)
+    alike = len(os.path.commonprefix([fn, core]))
+    if named:
+        s += 350
+    elif alike >= 5 and alike * 2 >= len(core):
+        s += 200
     # Known binary directories
     if "/binaries/win64/" in rel or "/bin/win64/" in rel or rel.startswith("binaries/win64/"):
         s += 400
@@ -955,14 +1427,13 @@ def _score(exe: Path, folder: Path) -> float:
         s += 300
     elif "/bin/" in rel or rel.startswith("bin/"):
         s += 200
+    # Only with the game's name: Guild Wars 2 plays from the root and keeps
+    # its browser in bin64.
+    elif named and exe.parent.name.lower() in ("bin64", "bin_x64", "x64"):
+        s += 200
     # Engine tooling is never the game itself
     if "/engine/binaries/" in rel or rel.startswith("engine/binaries/"):
         s -= 900
-    # Executable name resembling the folder name
-    fn = re.sub(r"[^a-z0-9]", "", folder.name.lower())
-    sn = re.sub(r"[^a-z0-9]", "", stem)
-    if fn and sn and (sn in fn or fn in sn):
-        s += 350
     # An executable in the root is usually a good candidate
     if exe.parent == folder:
         s += 120
@@ -992,6 +1463,10 @@ _TRIAL = re.compile(r"[\s._-]*(trial|demo)$")
 # "UBOAT Launcher.exe" beside "UBOAT.exe": the launcher is the settings box
 # that starts the game, and ReShade in front of it hooks nothing (#152).
 _LAUNCHER = re.compile(r"[\s._-]*launcher$")
+# A second build beside the plain one: KoikatuVR beside Koikatu, noita_dev
+# beside noita, and swtor_RC2, the DirectX 12 client the launcher offers as
+# an experiment beside swtor.
+_VARIANT = re.compile(r"[\s._-]*(vr|rc\d|dev|debug|test|editor|server|benchmark)$")
 # The marker a game puts on one of its two builds: Subnautica32, Game_x64,
 # Game-Win32 (#190).
 _BITS_MARK = re.compile(r"[\s._-]*(x86|x64|win32|win64|32|64)(bit)?$")
@@ -1005,6 +1480,7 @@ _BITS_MARK = re.compile(r"[\s._-]*(x86|x64|win32|win64|32|64)(bit)?$")
 _LAUNCHER_NAME = re.compile(
     r"launcher([\s._-]|$)"                     # GTAVLauncher, UBOAT Launcher
     r"|^launch([\s._-]|$)"                     # Launch, Launch Game
+    r"|bootstrapper([\s._-]|$)"                # FortniteBootstrapper
     r"|^start_protected_game$"                 # Easy Anti-Cheat's bootstrapper
     r"|^(eos|epic|ea|origin|uplay|ubisoft)[\s._-]?(launch|start)",
     re.I)
@@ -1033,14 +1509,57 @@ def real_exe_for(exe: Path, candidates: list[Path] | None = None) -> Path | None
     return better[0] if better else None
 
 
-def find_game_exes(folder: Path) -> list[Path]:
-    """Candidate game executables, most likely first."""
+def _source_layout(folder: Path) -> bool:
+    """Valve's Source layout, by its two own marks: engine.dll under bin\\
+    (32- or 64-bit) and a gameinfo.txt in one of the game folders beside it.
+
+    Both, because bin\\engine.dll alone is a name other engines use too, and
+    one of those may keep its real executable in bin\\ behind a small
+    starter in the root.
+    """
+    try:
+        if not any((folder / "bin" / sub / "engine.dll").is_file()
+                   for sub in ("", "x64", "win64")):
+            return False
+        with os.scandir(folder) as it:
+            return any(e.is_dir() and os.path.isfile(
+                os.path.join(e.path, "gameinfo.txt")) for e in it)
+    except OSError:
+        return False
+
+
+def _runs_on_dotnet(folder: Path) -> bool:
+    """A .NET program without an exe of its own, which a script starts through
+    `dotnet <name>.dll`: tModLoader."""
+    names = {n.lower() for n in foldertree.listing(folder)[1]}
+    return any(n.endswith(".runtimeconfig.json")
+               and n.removesuffix(".runtimeconfig.json") + ".dll" in names for n in names)
+
+
+def why_no_exe(folder: Path) -> str:
+    """Why find_game_exes has nothing for this folder, when it can tell, or ""."""
+    if not _runs_on_dotnet(Path(folder)):
+        return ""
+    return ("this game runs in a .NET host that is not in its folder yet - "
+            "start it once, then scan again")
+
+
+_left_out: dict[str, list[Path]] = {}
+
+
+def left_out(folder: Path) -> list[Path]:
+    """The programs the last search of this folder saw and ranked as no game.
+    An older version may have ranked one first and installed beside it."""
+    return _left_out.get(_key(folder), [])
+
+
+def find_game_exes(folder: Path, seconds: float | None = None) -> list[Path]:
+    """Candidate game executables, most likely first. `seconds` gives a folder
+    that was cut_short more time than a scan has for each."""
     folder = Path(folder)
     if not folder.is_dir():
         return []
-    cands = _walk_exes(folder)
-    if not cands:
-        return []
+    cands = _walk_exes(folder, seconds=seconds)
     score = {p: _score(p, folder) for p in cands}
     # A trial or demo build beside the full game's executable matches the
     # folder name just as well and is often as large, so it won: Need for
@@ -1053,6 +1572,10 @@ def find_game_exes(folder: Path) -> list[Path]:
             base = pat.sub("", p.stem.lower())
             if base != p.stem.lower() and (p.parent, base) in stems:
                 score[p] -= 600
+        # 400, as below: it stays in the list for whoever plays it.
+        plain = _VARIANT.sub("", p.stem.lower())
+        if plain != p.stem.lower() and (p.parent, plain) in stems:
+            score[p] -= 400
     # And a launcher whose game is not named after it: GTAVLauncher.exe
     # beside GTA5.exe (#191). Only when something else here could be the
     # game - a folder holding nothing but a launcher still has to offer it,
@@ -1061,6 +1584,19 @@ def find_game_exes(folder: Path) -> list[Path]:
         for p in cands:
             if launcher_like(p):
                 score[p] -= 600
+    # Valve's Source layout: the game's executable sits in the root and is
+    # tiny (hl2.exe is about 100 KB), and bin\ beside it holds engine.dll
+    # together with the SDK's tools - elementviewer.exe, hlmv.exe,
+    # hammer.exe - each of them megabytes. "/bin/" and size together ranked a
+    # tool first: Half-Life 2: Episode Two was set up in front of
+    # elementviewer.exe, which nobody starts (#669). A boost for the root
+    # and no penalty for bin\, so a game that really does live in bin\
+    # behind a small root launcher still wins on its name and size.
+    if _source_layout(folder):
+        for p in cands:
+            if p.parent == folder and looks_like_game(p) \
+                    and not launcher_like(p):
+                score[p] += 500
     # Both builds of one game side by side: Subnautica.exe and
     # Subnautica32.exe score the same on name, folder and size, and the
     # 32-bit one was picked - the feeder went in front of an executable
@@ -1090,6 +1626,12 @@ def find_game_exes(folder: Path) -> list[Path]:
     scored = sorted(cands, key=lambda p: score[p], reverse=True)
     # Drop obvious helpers, but never return nothing if that is all there is.
     good = [p for p in scored if score[p] > -500]
+    _left_out[_key(folder)] = scored[len(good):]
+    if not good and _runs_on_dotnet(folder):
+        # The game's own process, once its start script has fetched it; until
+        # then there is no program here to install beside.
+        host = folder / "dotnet" / "dotnet.exe"
+        return [host] if host.is_file() else []
     return good or scored
 
 
@@ -1101,6 +1643,53 @@ def resolve_target(target: Path) -> tuple[Path, list[Path]]:
     if target.is_dir():
         cands = find_game_exes(target)
         if not cands:
-            raise PEError(f"No .exe found in {target}.")
+            raise PEError(why_no_exe(target) or f"No .exe found in {target}.")
         return cands[0], cands
     raise PEError(f"{target} not found.")
+
+
+
+def agility_export(path, read_cap=64 << 20):
+    """(D3D12SDKVersion, D3D12SDKPath) an exe exports, or (None, None).
+    The D3D12 runtime reads these two exports from the process exe."""
+    try:
+        with open(path, "rb") as fh:
+            b = fh.read(read_cap)
+        pe = struct.unpack_from("<I", b, 0x3C)[0]
+        if b[pe:pe + 4] != b"PE\0\0":
+            return None, None
+        nsec = struct.unpack_from("<H", b, pe + 6)[0]
+        optsz = struct.unpack_from("<H", b, pe + 20)[0]
+        opt = pe + 24
+        magic = struct.unpack_from("<H", b, opt)[0]
+        dd = opt + (112 if magic == 0x20B else 96)
+        erva, esz = struct.unpack_from("<II", b, dd)
+        if not erva:
+            return None, None
+        secs = [struct.unpack_from("<IIII", b, opt + optsz + i * 40 + 8)
+                for i in range(nsec)]           # vsize, va, rawsize, rawptr
+        def off(rva):
+            for vs, va, rs, rp in secs:
+                if va <= rva < va + max(vs, rs):
+                    return rva - va + rp
+            return None
+        e = off(erva)
+        n = struct.unpack_from("<I", b, e + 24)[0]
+        funcs, names, ords = struct.unpack_from("<III", b, e + 28)
+        ver = sdk = None
+        for i in range(n):
+            nm_off = off(struct.unpack_from("<I", b, off(names) + 4 * i)[0])
+            nm = b[nm_off:b.index(b"\0", nm_off)]
+            if nm not in (b"D3D12SDKVersion", b"D3D12SDKPath"):
+                continue
+            o = struct.unpack_from("<H", b, off(ords) + 2 * i)[0]
+            rva = struct.unpack_from("<I", b, off(funcs) + 4 * o)[0]
+            p = off(rva)
+            if nm == b"D3D12SDKVersion":
+                ver = struct.unpack_from("<I", b, p)[0]
+            else:
+                sdk = b[p:b.index(b"\0", p)].decode("ascii", "replace")
+        return ver, sdk
+    except (OSError, struct.error, ValueError, TypeError):
+        return None, None
+

@@ -27,9 +27,10 @@ registers it by name). Verified on this machine: the GTA IV runtime's
 """
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
+
+from . import foldertree
 
 # The runtime folder and the file inside it that IS the runtime.
 TREX = ".trex"
@@ -47,8 +48,8 @@ UPLIFT, NEURAL = "uplift", "neural"
 PREFIX = {UPLIFT: "rtx.neuralUplift", NEURAL: "rtx.neuralRendering"}
 
 # Folders that never hold a .trex and can hold hundreds of thousands of
-# files. Same idea as dlss._SKIP_DIRS, kept separate so this module has no
-# import of its own to trip over (dlss imports this one).
+# files. Same idea as dlss._SKIP_DIRS, kept separate because dlss imports
+# this module.
 _SKIP_DIRS = {"content", "paks", "saved", "logs", "movies", "sounds", "music",
               "videos", "localization", "shadercache", "derivedcache", "cache",
               "textures", "maps", "levels", "audio", "data", "assets", "mods",
@@ -69,28 +70,12 @@ def find_runtime(folder: Path) -> Path | None:
     Only a `.trex` that actually holds the runtime DLL counts: an empty
     folder of that name is not a Remix install.
     """
-    folder = Path(folder)
-    level = [folder]
-    for _ in range(_WALK_DEPTH):
-        nxt: list[Path] = []
-        for d in level:
-            cand = d / TREX
-            if (cand / RUNTIME_DLL).is_file():
-                return cand
-            try:
-                with os.scandir(d) as it:
-                    for e in it:
-                        # Unlike the DLSS walk a dot-folder is what we are
-                        # after, but only the one we want.
-                        if (e.is_dir(follow_symlinks=False)
-                                and e.name.lower() not in _SKIP_DIRS
-                                and not e.name.startswith(".")):
-                            nxt.append(Path(e.path))
-            except OSError:
-                continue
-        if not nxt:
-            break
-        level = nxt
+    for root, dirs, _files in foldertree.Walk(folder, depth=_WALK_DEPTH - 1):
+        # Unlike the DLSS walk a dot-folder is what we are after, but only
+        # the one we want.
+        if any(d.lower() == TREX for d in dirs) and (Path(root) / TREX / RUNTIME_DLL).is_file():
+            return Path(root) / TREX
+        dirs[:] = [d for d in dirs if d.lower() not in _SKIP_DIRS and not d.startswith(".")]
     return None
 
 

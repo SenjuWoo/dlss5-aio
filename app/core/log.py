@@ -109,7 +109,10 @@ def start(version: str) -> None:
         try:
             from . import prefs
             import json
-            write("resolved preferences: " + json.dumps(prefs.load(), sort_keys=True), "debug")
+            kept = dict(prefs.load())
+            if kept.get("launch_args"):         # typed in, and some games take a password there
+                kept["launch_args"] = f"set for {len(kept['launch_args'])}"
+            write("resolved preferences: " + json.dumps(kept, sort_keys=True), "debug")
         except Exception as e:
             write(f"resolved preferences could not be read: {e}", "warn")
     try:

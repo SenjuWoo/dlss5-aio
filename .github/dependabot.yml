@@ -8,3 +8,13 @@ updates:
     groups:
       actions:
         patterns: ["actions/*"]
+  # The packed CA bundle and the build tools. PyInstaller comes on its own: the address
+  # and hash of its source in scripts/Build-Bootloader.ps1 have to change with it.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      build:
+        patterns: ["*"]
+        exclude-patterns: ["pyinstaller"]

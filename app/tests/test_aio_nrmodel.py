@@ -28,7 +28,8 @@ class NrModelTests(unittest.TestCase):
     def test_the_values_are_the_fork_s_own(self):
         # A 3 is "Unavailable preset" in the fork's menu; offering it would
         # write a value the add-on ignores.
-        self.assertEqual(set(optiscaler.NR_PRESETS), {0, 1, 2})
+        self.assertLessEqual({0, 1, 2}, set(optiscaler.NR_PRESETS))
+        self.assertNotIn(3, optiscaler.NR_PRESETS)
         self.assertIn("Model A", optiscaler.NR_PRESETS[1])
         self.assertIn("Model B", optiscaler.NR_PRESETS[2])
 

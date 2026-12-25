@@ -1,5 +1,57 @@
 # Changelog
 
+## 3.0.0 - 2026-12-25
+The app now covers everything around DLSS in a game, not only its files, and every change it makes is written down and can be taken back from one place.
+
+**New**
+- **Driver settings per game** (tab **driver & Windows**): DLSS model and quality mode, Ray Reconstruction model and mode, frame generation 2x to 6x or dynamic and its model, the newest DLSS files the driver holds, Smooth Motion, low latency mode, frame caps, vertical sync, power mode, filtering, Resizable BAR and the Vulkan/OpenGL window. Each row says when a value comes from NVIDIA or from a setting made for every program. No file in the game folder changes.
+- **Windows settings per game**: graphics card, full screen optimisations, display scaling, run as administrator.
+- **my PC**: checks the graphics card, driver, Windows, graphics scheduling, Visual C++ files, overlays, folder protection and free space; shows or hides NVIDIA's DLSS label; clears shader caches; frees backups that are identical to the file in the game; lists every change in force in every game, with one button that puts all of it back; and keeps a history.
+- **OptiScaler picture controls**: render scale, output scaling, sharpness and texture sharpness per game, beside the frame cap.
+- **Several games at once**: Ctrl+click games in the library to update their DLSS files, set or take back driver settings, or hide them together. A batch can be stopped after the game it is on.
+- **Library**: three cover sizes, sorting by launcher, graphics API, route and status, filters by state, the DLSS version on each cover, and play from the page of a game with neural rendering installed.
+- **Choose a build**: give one game an earlier DLSS build signed by NVIDIA when the newest does not suit it, in the window or with `--update-dlls --build`. "Update all" then leaves that game alone.
+- The background download of a new version of this app can be turned off in the help menu.
+- **RTX Remix**: GTA IV installs again. Its project now publishes the renderer as a second file, and both parts go in and come out together. Of a release with several files, developer tools are never taken for the mod.
+- **Command line**: `--list-games`, `--scan-all`, `--update-all`, `--restore-all`, with JSON output that also names a publisher that could not be reached. A failure ends with exit code 1 and an `error:` line; these four put it in the JSON. `DLSS5-AIO-cli.cmd` beside the program waits for the result, for scripts and for `>` in PowerShell.
+- The installer engine is up to date with DLSS5-Autopilot 3.0.1, with this fork's recovery rules kept.
+
+**Safer**
+- Driver and Windows settings are only taken back while they still hold the value this app wrote. What you or another program set since stays.
+- Anti-cheat: Call of Duty (Ricochet) and Marvel Rivals were read as clean, and a Skyrim mod file named "Ricochet" blocked Skyrim. Both are fixed. A folder that cannot be read counts as unknown instead of clean, and installing into a protected game from the command line needs `--allow-anticheat`. When a protected game still has files this app replaced, putting the game's own back is the first thing its row offers.
+- Downloads: components are checked against the SHA256 GitHub publishes, cached files are checked again before use, and redirects are held to the listed hosts.
+- **restore original** checks the backup before it writes, and keeps it when it is damaged.
+- A reinstall, repair or route change that fails, for whatever reason, puts the earlier installation back as it was, also without internet. After a crash the next install, repair or uninstall of that game does it, and so does an update or **restore original** of its DLSS files.
+- An uninstall that stopped half way, because a file was still in use, and an installation after it lost the game's own DLLs. The originals now survive a stop at any step, in any order.
+- When a game or an RTX Remix mod updates a file this app had replaced, **uninstall** and **restore original** keep the new file instead of bringing the old one back, and a repair or another update backs up the new one.
+- A game that moved to another library can be taken back completely, and a damaged installation record no longer locks the game.
+- An installation whose shaders would go through a linked folder into other games is refused before anything is written.
+- A folder with a second copy of OptiScaler no longer makes every installation fail. The copy is moved aside and comes back on uninstall.
+- When an installed game crashes within two minutes of starting, the app says so and offers to install without neural rendering.
+- An RTX Remix mod is only added or removed while the game is closed, and asks about an anti-cheat like every other change. It can be removed after you changed its settings; your version of the file is kept beside it.
+- Windows' own tools are started by their full path. A `tasklist.exe` beside the app is never run.
+- The DLL updater no longer follows folder links out of the game folder, and a full disk is noticed before anything is written.
+
+**Better detection**
+- The right program is found for Black Desert, Silver Palace, Skyrim, Garry's Mod, Noita, Koikatsu, Fortnite, tModLoader and others that ship a launcher, editor or patcher beside the game.
+- Unity 6, SDL2, Electron and Game Pass games no longer get the wrong graphics API, and Game Pass games list their DLLs.
+- Battle.net games are found through the launcher's own entries in Windows, wherever they are installed.
+- A game with an online mode says so before a DLL is changed, and **update all** leaves out games that are only played online.
+- DLSS files that a mod brought are shown and left alone.
+
+**Faster**
+- A scan reads several games at a time and each folder once; the watcher in the tray uses a fraction of the processor time it did; the library and the DLSS files page only draw what is on screen, so 400 games open as fast as 40.
+
+**The window**
+- Tab, Shift+Tab, Return, Space and the arrow keys reach everything. Touchpads scroll. Menus stay inside the window. Text and outlines have more contrast. The window follows the scaling of the monitor it is on.
+- A button that cannot be used now says why. A question that cannot be taken back starts on cancel.
+- "Runtimes" is now called **DLSS files**, and much of the wording is plainer, in all five languages.
+
+**The package**
+- Python 3.14.11 with OpenSSL 3.5.10 instead of 3.12.10 with 3.0.16. The download has 102 files instead of 1013.
+- Releases are built, tested and signed by GitHub Actions from the public source; `gh attestation verify` checks a download.
+- The old folders 01 to 06 have been removed from the repository. They stay in its history and in the v1.4.8 release.
+
 ## 2.2.5 - 2026-11-25
 - Command line: a game given by a relative path (`DLSS5-AIO.exe "Game" --scan-dlls` from the folder above it) read every runtime version as blank, and `--update-dlls` then reported a 3.7.20 DLL as "is current" and left it alone. Windows' version API resolves a relative file name through the DLL search path, and the release's launcher removes the working folder from that path. The version reader now always passes an absolute path; an absolute target always worked, and the window was never affected.
 - A runtime whose version cannot be read is now reported as "no version could be read from the file - left unchanged" instead of "is current".

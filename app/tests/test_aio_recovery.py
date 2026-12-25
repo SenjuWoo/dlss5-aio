@@ -1,10 +1,10 @@
 """Real filesystem recovery checks for failed writes, later edits and untrusted records."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import os
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 import tempfile
 import unittest
@@ -43,7 +43,6 @@ class RecoveryTests(unittest.TestCase):
 
     def test_backup_failure_never_replaces_original(self):
         self.destination.write_bytes(b"GAME ORIGINAL")
-        real = installer.shutil.copyfile
         def failed(src, dst, *args, **kwargs):
             Path(dst).write_bytes(b"PARTIAL BACKUP")
             raise OSError("injected backup write failure")
@@ -126,7 +125,12 @@ class RecoveryTests(unittest.TestCase):
         installer._copy(self.source, self.destination, self.rep, self.root)
         self.assertIn(b"CURRENT PERSONAL", [p.read_bytes() for p in self.root.glob("*.dlss5-aio-displaced*")])
         data = json.loads((self.root / installer.MANIFEST).read_text())
-        self.assertNotIn(self.destination.name + installer.BACKUP_SUFFIX, data["hashes"])
+        # On the record as it is: without its hash no uninstall would ever finish.
+        self.assertEqual(data["hashes"][self.destination.name + installer.BACKUP_SUFFIX],
+                         hashlib.sha256(b"EARLIER ORIGINAL").hexdigest())
+        installer.uninstall(self.game)
+        self.assertEqual(self.destination.read_bytes(), b"EARLIER ORIGINAL")
+        self.assertFalse((self.root / installer.MANIFEST).exists())
 
     def test_uninstall_preserves_later_edits_and_unowned_helper_files(self):
         installer._copy(self.source, self.destination, self.rep, self.root)
@@ -307,7 +311,7 @@ i._copy(src,root/'dxgi.dll',rep,root)
 
     def test_remix_restores_original_key_and_retains_later_other_settings(self):
         conf = self.root / "rtx.conf"
-        key = remix_key = "rtx.neuralUplift.enable"
+        key = "rtx.neuralUplift.enable"
         conf.write_bytes(b"quality = 2\r\nrtx.neuralUplift.enable = False\r\n")
         self.rep.remix = {"key": key, "conf_final_newline": True}
         installer._remix_option(conf, key, self.rep, self.root)

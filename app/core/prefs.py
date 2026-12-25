@@ -182,61 +182,22 @@ def is_renodx_sf(path: Path) -> bool:
         return False
 
 
-def _candidates() -> list[Path]:
-    hits: list[Path] = []
-
-    # 2) the renodx folder next to the app (and the app folder itself)
-    for d in (app_dir() / "renodx", app_dir()):
-        if d.is_dir():
-            try:
-                hits += [f for f in d.glob("*.addon64") if f.is_file()]
-            except OSError:
-                pass
-
-    # 3) Downloads / Desktop, one subfolder deep - people usually leave the
-    #    file inside a folder rather than loose on the Desktop.
-    home = Path.home()
-    roots = [home / "Downloads", home / "Desktop",
-             Path(os.environ.get("USERPROFILE", home)) / "Downloads"]
-    for d in roots:
-        if not d.is_dir():
-            continue
-        try:
-            hits += [f for f in d.glob("*.addon64") if f.is_file()]
-            for sub in d.iterdir():
-                if sub.is_dir() and not sub.name.startswith("."):
-                    try:
-                        hits += [f for f in sub.glob("*.addon64") if f.is_file()]
-                    except OSError:
-                        continue
-        except OSError:
-            continue
-
-    uniq: dict[Path, Path] = {}
-    for f in hits:
-        try:
-            uniq.setdefault(f.resolve(), f)
-        except OSError:
-            continue
-    good = [f for f in uniq.values() if is_renodx(f)]
-    good.sort(key=lambda f: f.stat().st_mtime, reverse=True)
-    return good
-
-
 def find_renodx(sf: bool = False) -> tuple[Path | None, list[Path]]:
-    """(file_to_use, all_candidates) of the requested family.
+    """(file_to_use, [file_to_use]) of the requested family, or (None, []).
 
-    A remembered choice wins, but only if it is of the right family - a
-    remembered renodx-dlss5 must not be handed to the renodx-dlss route.
+    Only a file the person picked (remember_renodx) is ever used, and only if
+    it is of the right family - a remembered renodx-dlss5 must not be handed
+    to the renodx-dlss route. Nothing is searched for: a search of the app
+    folder, Downloads and the Desktop took a stray "renodx-dlss (1).addon64"
+    lying beside the source checkout and installed it into Moon Sweepers
+    (2026-12-13), and a file nobody chose is not "your own file".
     """
-    cands = [c for c in _candidates() if is_renodx_sf(c) == sf]
     saved = get("renodx_local")
     if saved:
         p = Path(saved)
         if p.is_file() and is_renodx_sf(p) == sf:
-            others = [c for c in cands if c.resolve() != p.resolve()]
-            return p, [p] + others
-    return (cands[0] if cands else None), cands
+            return p, [p]
+    return None, []
 
 
 def remember_renodx(path: Path | None) -> None:
@@ -253,18 +214,32 @@ def installs() -> list[str]:
     return [str(x) for x in v] if isinstance(v, list) else []
 
 
+def _folder(path) -> str:
+    """One folder, however it is spelled: stores differ in letter case, and a
+    library moved to another drive is often reached through a junction."""
+    return os.path.normcase(os.path.realpath(path))
+
+
 def _change_paths(key: str, folder, add: bool) -> list[str]:
     """Keep the list read and its edit under one shared profile lock."""
     with mutation_lock():
         old = get(key, [])
         values = [str(x) for x in old] if isinstance(old, list) else []
-        path = str(folder)
-        same = lambda value: os.path.normcase(os.path.abspath(value)) == os.path.normcase(os.path.abspath(path))
+        path, mine = str(folder), _folder(folder)
+        same = lambda value: _folder(value) == mine
         if add and any(same(value) for value in values):
             return values
         values = values + [path] if add else [value for value in values if not same(value)]
         set_(key, values)
         return values
+
+
+def uses_layer(kind: str, install_dir) -> bool:
+    """Is this folder on the list of installs that need our "Vulkan" or
+    "OpenXR" layer?"""
+    games = {"vulkan": vulkan_games, "openxr": openxr_games}[kind.lower()]()
+    mine = _folder(install_dir)
+    return any(_folder(value) == mine for value in games)
 
 
 def add_install(install_dir) -> None:
@@ -277,6 +252,21 @@ def drop_install(install_dir) -> None:
 
 def vulkan_games() -> list[str]:
     v = get("vulkan_games", [])
+    return v if isinstance(v, list) else []
+
+
+def vulkan_games_or_none() -> list[str] | None:
+    """The same list, or None when the settings cannot be read right now.
+
+    For the one caller that DELETES on "no Vulkan install left": a locked or
+    half-written settings file reads as an empty list through get(), and an
+    empty list there takes a registration away that installs still need
+    (gate 2.0.9)."""
+    with _lock:
+        data, readable = _read()
+    if not readable:
+        return None
+    v = data.get("vulkan_games", [])
     return v if isinstance(v, list) else []
 
 
@@ -302,3 +292,41 @@ def add_openxr_game(install_dir) -> None:
 
 def drop_openxr_game(install_dir) -> list[str]:
     return _change_paths("openxr_games", install_dir, False)
+
+
+# 3.0 (Dalga F, request #15): the arguments a game is started with, per game,
+# keyed by its folder as Windows compares names. One line of text: what the
+# person typed, passed to the game unchanged by autopilot and the shortcuts.
+LAUNCH_ARGS = "launch_args"
+LAUNCH_ARGS_MAX = 1024
+
+
+def _game_key(install_dir) -> str:
+    return os.path.normcase(str(Path(install_dir)))
+
+
+def _clean_args(text) -> str:
+    """One line, no control characters, at most LAUNCH_ARGS_MAX long."""
+    s = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in str(text or ""))
+    return s.strip()[:LAUNCH_ARGS_MAX].strip()
+
+
+def launch_args(install_dir) -> str:
+    """The arguments set for this game, or ""."""
+    m = get(LAUNCH_ARGS)
+    v = m.get(_game_key(install_dir)) if isinstance(m, dict) else None
+    return _clean_args(v) if isinstance(v, str) else ""
+
+
+def set_launch_args(install_dir, text) -> str:
+    """Set (or, with "", clear) this game's arguments; returns what was kept."""
+    clean = _clean_args(text)
+    with mutation_lock(), _lock:
+        m = get(LAUNCH_ARGS)
+        m = dict(m) if isinstance(m, dict) else {}
+        if clean:
+            m[_game_key(install_dir)] = clean
+        else:
+            m.pop(_game_key(install_dir), None)
+        set_(LAUNCH_ARGS, m)
+    return clean

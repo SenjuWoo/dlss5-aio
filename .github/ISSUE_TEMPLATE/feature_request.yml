@@ -1,0 +1,16 @@
+name: Idea
+description: Something the app should do or do differently.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What would you like to do?
+      description: The goal and the game it is for, more than the button.
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: Where does it work today?
+      description: Another tool, a setting, a page that explains it.

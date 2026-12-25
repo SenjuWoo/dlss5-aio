@@ -1,8 +1,16 @@
 __pycache__/
 *.pyc
+.venv/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+# builds
 .build/
 dist/
 outputs/
 *.spec.bak
-.venv/
+# local tools and notes
 .impeccable/
+*.local.md

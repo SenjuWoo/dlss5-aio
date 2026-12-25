@@ -28,7 +28,7 @@ and only offered when the game itself ships a DLSS Frame Generation runtime.
 from __future__ import annotations
 
 import json
-import shutil
+import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -37,11 +37,21 @@ from . import net, pe
 # The release LIST, not /releases/latest: v1.3.2 turned the three files into
 # a single RTXMFG.dll in RTXMFG-v1.3.2.zip, and "latest" plus an any-zip
 # fallback picked that zip and failed on its first missing file (#141).
-API = "https://api.github.com/repos/dashdogy/RTX40MFG-Unlock/releases?per_page=20"
+API = "https://api.github.com/repos/dashdogy/MFG-Unlocker/releases?per_page=100"
 # The asset name of the releases this module knows how to place
 # (Universal-RTX-40-MFG-Unlock-v1.2.1.zip, the last of them so far).
 ASSET_PREFIX = "universal-rtx-40-mfg-unlock"
-LOADER_API = "https://api.github.com/repos/ThirteenAG/Ultimate-ASI-Loader/releases/latest"
+# ...and that release asked for by its tag. It is the 15th entry of the list
+# today and github.com's pages (the fallback when the API is rate limited)
+# show 12, so the list alone lost it (2.1.1). The project renamed itself
+# RTX40MFG-Unlock -> MFG-Unlocker; the old name only works by redirect.
+# The hash of its zip is in sources.PINNED_SHA256; net.download() checks it.
+PIN_TAG = "v1.2.1"
+PIN_API = f"https://api.github.com/repos/dashdogy/MFG-Unlocker/releases/tags/{PIN_TAG}"
+# Pinned to the release this route was last run against. v10.0.0 (2026-10-21)
+# is a major step nobody has run it with; move the pin once someone has.
+LOADER_API = ("https://api.github.com/repos/ThirteenAG/Ultimate-ASI-Loader/"
+              "releases/tags/v9.7.4")
 LOADER_ASSET = "Ultimate-ASI-Loader_x64.zip"
 # What the release zip carries and where it goes: beside the executable.
 FILES = ("RTX40MFGCore.dll", "RTX40MFG.asi", "RTX40MFG-UI.addon64")
@@ -234,7 +244,22 @@ def resolve() -> tuple[str, str]:
     newer layout is not taken on trust (#141); the installer places FILES
     and nothing else.
     """
-    rels = net.json_get(API)
+    try:
+        pin = net.json_get(PIN_API)
+    except Exception:
+        pin = None
+    for a in (pin.get("assets") or []) if isinstance(pin, dict) else []:
+        n = str(a.get("name", "")).lower()
+        if (n.startswith(ASSET_PREFIX) and n.endswith(".zip")
+                and a.get("browser_download_url")):
+            return pin.get("tag_name", PIN_TAG), a["browser_download_url"]
+    try:
+        rels = net.json_get(API)
+    except urllib.error.HTTPError as e:
+        # A repository that is gone or closed is the project changing, not a
+        # failed install: the caller skips this extra on ShapeChanged alone.
+        raise ShapeChanged(f"the RTX40MFG-Unlock release list answered HTTP {e.code} - "
+                           f"the rest of the install is unaffected") from e
     if not isinstance(rels, list):
         rels = [rels] if isinstance(rels, dict) else []
     rels = [r for r in rels if isinstance(r, dict)
@@ -425,16 +450,16 @@ def remove_leftovers(exe_dir: Path, preinstalled, log=None, hashes=None) -> list
         p = net.inside(exe_dir, n)
         if n.lower() in lowers and p.is_file():
             # Legacy ownership lists have no hashes, so preserve their current bytes.
-            kept = installer._displace(p)
-            p.unlink()
+            if net.sha256(p) != installer._record_hash({"hashes": hashes or {}}, n):
+                log(f"      preserved {n} as {installer._displace(p).name}")
+            installer._unlink(p)
             gone.append(n)
-            log(f"      preserved {n} as {kept.name}")
     for n in LOADER_NAMES:
         if n.lower() not in lowers:
             continue
         p = net.inside(exe_dir, n)
         bak = net.inside(exe_dir, n + BACKUP_SUFFIX)
-        if p.is_file():
+        if p.is_file() and net.sha256(p) != installer._record_hash({"hashes": hashes or {}}, n):
             installer._displace(p)
         if bak.is_file():
             if net.sha256(bak) != installer._record_hash({"hashes": hashes or {}}, bak.name):
@@ -444,12 +469,19 @@ def remove_leftovers(exe_dir: Path, preinstalled, log=None, hashes=None) -> list
             gone.append(bak.name)
             log(f"      put your own {n} back")
         elif p.is_file():
-            p.unlink()
+            installer._unlink(p)
         gone.append(n)
         ini = p.with_suffix(".ini")
         if ini.name.lower() in lowers and ini.is_file():
-            installer._displace(ini)
-            ini.unlink()
+            if net.sha256(ini) != installer._record_hash({"hashes": hashes or {}}, ini.name):
+                installer._displace(ini)
+            theirs = net.inside(exe_dir, ini.name + BACKUP_SUFFIX)
+            expected = installer._record_hash({"hashes": hashes or {}}, theirs.name)
+            if theirs.is_file() and expected and net.sha256(theirs) == expected:
+                installer._atomic_copy(theirs, ini)     # the settings of their own loader
+                gone.append(theirs.name)
+            else:
+                installer._unlink(ini)
             gone.append(ini.name)
     if gone:
         log(f"      multi-frame generation off: removed {', '.join(gone)}")

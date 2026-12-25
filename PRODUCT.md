@@ -14,7 +14,7 @@ PC gamers and modders with NVIDIA, AMD or Intel GPUs who keep many games install
 
 ## Product Purpose
 
-One portable game-focused app: discover games, update compatible NVIDIA/AMD/Intel runtime DLLs with verified downloads, install a compatible neural-rendering route, keep originals, and restore them. Success is a user who trusts what it touched, because every change is previewed, backed up and reversible.
+One portable game-focused app: discover games, update compatible NVIDIA/AMD/Intel runtime DLLs with verified downloads, install a compatible neural-rendering route, set what the NVIDIA driver and Windows offer per game, keep originals, and put everything back. Success is a user who trusts what it touched, because every change is previewed, backed up and reversible.
 
 ## Positioning
 
@@ -22,11 +22,12 @@ Trust and reversibility are the product: verified publisher builds, byte-checked
 
 ## Operating Context
 
-Windows desktop, long sessions beside games and launchers, often at night in a dim room, mouse and keyboard, 1280x800 up to 4K, DPI scaling. Pages: games library, per-game install page, runtime updates, RTX Remix, VR, settings panel, log drawer, dialogs.
+Windows desktop, long sessions beside games and launchers, often at night in a dim room, mouse and keyboard, 1280x800 up to 4K, DPI scaling. Pages: games library, game page with tabs, DLSS files, RTX Remix, VR, my PC, log drawer, dialogs.
 
 ## Capabilities and Constraints
 
-- All behaviour, safety logic, recovery and tests stay untouched; this is a visual and layout overhaul only.
+- Every change is recorded before it is made and can be taken back, inside and outside the game folder. A value someone changed afterwards is left alone.
+- Settings that need administrator rights in the driver are not offered.
 - UI is drawn on a Tk Canvas through `app/core/ui/kit.py` with tokens in `theme.py`; fonts must come from Windows system fonts or a bundled OFL face; no new runtime dependencies.
 - Screen capture, video and image-processing workflows stay excluded.
 - Online-game and anti-cheat warnings must stay prominent.
@@ -35,7 +36,6 @@ Windows desktop, long sessions beside games and launchers, often at night in a d
 
 - Name: DLSS 5 AIO. Owner: SenjuWoo. MIT licence; upstream MIT credit to DLSS5-Autopilot is retained in docs and licences.
 - (assumed) Stay a dark app. Do not resemble the Autopilot look: left icon rail, monospace type, amber-on-black, thin accent bars. Avoid neon, glow and gradient "AI-dark" styling.
-- The current double-chevron icon is inherited from upstream and should be replaced.
 
 ## Evidence on Hand
 
@@ -50,4 +50,4 @@ Screenshots of the current build in `docs/images/` (fixture games only). No real
 
 ## Accessibility & Inclusion
 
-Text contrast at least 4.5:1, state never conveyed by colour alone, full keyboard reach for controls, honour Windows DPI scaling.
+Text contrast at least 4.5:1, state never conveyed by colour alone, full keyboard reach for controls, honour Windows DPI scaling, also when the window moves to another monitor.

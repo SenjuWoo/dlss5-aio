@@ -13,12 +13,14 @@ import threading
 import time
 from pathlib import Path
 
-from .. import autopilot, community, diagnose, dlss, gpu, installer, log, prefs, verdicts
+from .. import autopilot, community, diagnose, dlss, gpu, i18n, installer, log, prefs, verdicts
 from ..lookout import Lookout
+from ..said import drawn
 from . import theme as T
 from . import win
-from .ctl_game import (CLOSING_FAULT_NOTE, crash_is_this_session, fault_in_this_folder, fault_while_closing,
-                       note_closing_fault)
+from .ctl_game import (CLOSING_FAULT_NOTE, crash_is_this_session, crashed_waiting, fault_in_this_folder,
+                       fault_while_closing, note_closing_fault, note_launch_crash, waiting_verdict)
+from .shell import LiveText
 
 
 class WatchControl:
@@ -26,6 +28,8 @@ class WatchControl:
         self.lookout = Lookout(lambda ev: self.q.put(("look", ev)))
         self.tray = None
         self.hidden_to_tray = False
+        self.running: set = set()      # folders the watcher saw start and not yet close
+        self.running_since: dict = {}  # ...and when (a 'did it work?' after that outranks the card)
         plans = prefs.get("autopilot_plans")
         # a hand-edited entry that is not a plan is dropped, not raised on
         self.plans: dict = ({k: v for k, v in plans.items() if isinstance(v, dict)}
@@ -39,9 +43,19 @@ class WatchControl:
         """Watch every installed game in the library (after a scan, install, uninstall)."""
         if not self.watch_on():
             self.lookout.stop()
+            # nothing will say 'closed' any more: a card left at 'is running'
+            # would stay there, over every later result (gate 2.1.0)
+            self.running.clear()
+            self.running_since.clear()
             self._paint_watch()
             return
         n = self.lookout.set_games(self.all_games)
+        # a folder no longer watched never sends 'closed' either
+        watched = {self._folder_key(g.install_dir) for g in (self.all_games or [])
+                   if getattr(g, "installed", False)}
+        self.running.intersection_update(watched)
+        for k in [k for k in self.running_since if k not in self.running]:
+            self.running_since.pop(k, None)
         if n:
             self.lookout.start()
         self._paint_watch()
@@ -59,12 +73,12 @@ class WatchControl:
         on, bg = self.watch_on(), bool(prefs.get("watch_background", False))
         n = self.lookout.count()
         items = [
-            (("\u2022 " if on else "  ") + f"watch installed games ({n}) while the tool is open",
+            (("\u2022 " if on else "  ") + i18n.t("watch.menu_on", n=n),
              lambda: (prefs.set_("watch_games", not on), self.watch_refresh())),
-            (("\u2022 " if bg else "  ") + "keep watching in the tray when the window is closed",
+            (("\u2022 " if bg else "  ") + i18n.t("watch.menu_tray"),
              lambda: prefs.set_("watch_background", not bg)),
             None,
-            ("when a watched game closes, its logs are read and the answer shown", lambda: None, False),
+            (i18n.t("watch.menu_note"), lambda: None, False),
         ]
         self._watch_menu = self.shell.rail_menu(items, "nav_watch", T.px(560), max_rows=8)
 
@@ -82,7 +96,8 @@ class WatchControl:
     def _job_on(self, folder) -> str:
         """What is rewriting this folder right now, or "". An install,
         uninstall or autopilot pass on this game, a DLSS update in the folder
-        it sits in, or an "update all" (busy with no action of one game)."""
+        it sits in, or an "update all", which goes through every folder. The
+        words are for the log."""
         def norm(p):
             try:
                 return os.path.normcase(os.path.abspath(str(p)))
@@ -92,7 +107,7 @@ class WatchControl:
         if self.busy:
             g = self.game
             action = str(getattr(self, "action", "") or "")
-            if not action:
+            if action == "updating":
                 return "update all"
             if g is not None and key in (norm(g.install_dir), norm(g.folder)):
                 return action
@@ -108,9 +123,15 @@ class WatchControl:
         g = self._game_at(folder)
         name = g.name if g else Path(folder).name
         if kind == "started":
-            self.shell.status(f"{name} started - watching")
+            self.running.add(self._folder_key(folder))
+            self.running_since[self._folder_key(folder)] = time.time()
+            self.shell.status(LiveText(lambda: i18n.t("toast.started_watching", game=name)))
+            if self.game is g and g is not None:
+                self.refresh("game", soft=True)
             self.write(f"> {name} started - the watcher read what it loaded", "ok")
             return
+        self.running.discard(self._folder_key(folder))
+        self.running_since.pop(self._folder_key(folder), None)
         # A pass that waits for the game to close is rewriting this folder:
         # reading it now answered from half an install, overwrote the result
         # and offered the very route being installed.
@@ -119,7 +140,7 @@ class WatchControl:
             self.write(f"> {name} closed while {job} runs on it - that job gives the answer")
             return
         # closed: read the logs back, off the Tk thread
-        self.shell.status(f"{name} closed - reading its logs")
+        self.shell.status(LiveText(lambda: i18n.t("toast.closed_reading", game=name)))
         sm = self._sm()
 
         def work():
@@ -137,8 +158,46 @@ class WatchControl:
                     crash, _said = diagnose.windows_crash(Path(folder), exe)
                 except Exception:
                     crash = None
-            self.q.put(("lookdiag", (folder, rep, self.offered_routes(g, rep, sm), crash)))
+            # the person's own answer in the probe's overlay tab: a "works"
+            # records the versions that worked, as "did it work?" yes does
+            if g is not None:
+                try:
+                    autopilot.probe_verdict(g)
+                except Exception:
+                    log.exception("reading the probe's verdict")
+            self.q.put(("lookdiag", (folder, rep, self.offered_routes(g, rep, sm), crash,
+                                     self._card_measure(g, folder, rep))))
         threading.Thread(target=work, daemon=True).start()
+
+    @staticmethod
+    def _folder_key(folder) -> str:
+        try:
+            return os.path.normcase(os.path.abspath(str(folder)))
+        except Exception:
+            return str(folder)
+
+    def is_running(self, g) -> bool:
+        return g is not None and self._folder_key(g.install_dir) in self.running
+
+    def _card_measure(self, g, folder, rep):
+        """What the session just closed cost, for the card - read the way
+        'did it work?' reads it, and for the same routes. Worker thread; None
+        when the route logs nothing to read or the game did not run."""
+        if g is None or not getattr(rep, "ran", False):
+            return None
+        try:
+            man = diagnose._manifest(Path(folder)) or {}
+            route = str(man.get("path") or "")
+            if route == dlss.OPTI:
+                pass
+            elif route == dlss.FEEDER:
+                if not (g.bitness == 64 and g.api == "DX11" and not man.get("dxvk")):
+                    return None
+            else:
+                return None
+            return self._measure_session(folder, route, 100)
+        except Exception:
+            return None
 
     @staticmethod
     def ran(rep, seen: bool = True) -> bool:
@@ -163,7 +222,8 @@ class WatchControl:
             sup = dlss.detect(g.install_dir, g.folder, g.api, g.bitness or 0, sm, driver=gpu.driver_version(),
                               shared=shared, exe=g.exe)
             return autopilot.plan(sup.recommended, list(sup.options or []), shared or None, g,
-                                  klass=community.game_class(g.api, sup.native_dlss, sup.upscaler))
+                                  klass=community.game_class(g.api, sup.native_dlss, sup.upscaler),
+                                  driver=gpu.driver_version() or "")
         except Exception:
             log.exception(f"routes for {g.name}")
             return []
@@ -171,6 +231,7 @@ class WatchControl:
     def _on_lookdiag(self, payload) -> None:
         folder, rep, offered = payload[:3]
         crash = payload[3] if len(payload) > 3 else None
+        measured = payload[4] if len(payload) > 4 else None
         g = self._game_at(folder)
         if g is None:
             return
@@ -186,6 +247,7 @@ class WatchControl:
             # #289: shown - under the answer, and in the report - and not counted
             closing = note_closing_fault(rep, crash)
             crash = None
+        note_launch_crash(crash, g.install_dir)
         mod = str(getattr(crash, "module", "") or "") if crash is not None else ""
         said = str(rep.verdict)
         if crash is not None:
@@ -196,6 +258,10 @@ class WatchControl:
             elif getattr(rep, "never_ran", False) and fault_in_this_folder(crash, g.install_dir):
                 said = ("It started, and nothing here recorded the session - Windows recorded the fault"
                         + (f" in {mod}." if mod else "."))
+            elif waiting_verdict(rep) and not getattr(rep, "never_ran", False):
+                said = crashed_waiting(mod)
+                rep.findings = [f for f in rep.findings
+                                if "play once and check again" not in f"{f.title} {f.detail}"]
         working = said.startswith("Working") and crash is None
         nxt, why = self.next_route(g, rep, offered)
         if said != str(rep.verdict):
@@ -222,25 +288,39 @@ class WatchControl:
         if self.game is g:
             self._last_diag = rep
             self._last_crash = crash
+            self._card_measured = measured if working else None
             self.result = {"kind": "diagnosis", "ok": working, "ran": bool(rep.ran), "title": said,
+                           "at": time.time(),
                            "findings": [(f.level, f.title) for f in rep.findings if f.level in ("bad", "warn")][:3]}
+            self.reread_session()       # crash protection's offer, for the page that is open
         self.write("")
         self.write(f"=== {g.name} closed: {said} ===", "ok" if working else "warn")
         if closing:
             self.write(f"[--]   {closing}")
             self.write(CLOSING_FAULT_NOTE)
-        title = f"{g.name} closed"
+        title = i18n.t("toast.closed", game=g.name)
+        why = drawn(why)            # the entry above keeps the English
         if crash is not None:
-            text = "it crashed" + (f" in {mod}" if mod else "") + (f" - {why}" if why else "")
+            text = (i18n.t("toast.crashed_in", module=mod) if mod else i18n.t("toast.crashed")) + (f" - {why}" if why else "")
         else:
-            text = "working" if working else (why or first_words(rep.verdict))
-        actions = [("open", lambda g=g: self.open_game(g), not nxt)]
+            text = i18n.t("toast.working") if working else (why or first_words(i18n.verdict(rep.verdict)))
+        actions = [(i18n.t("btn.did_it_work"), lambda g=g: self.check_game(g), not nxt)]
         if nxt:
-            actions.insert(0, (f"try {community.route_name(nxt)}", lambda g=g, nxt=nxt: self.try_next(g, nxt), True))
+            # try_next runs the rest of the pass from nxt: with more than one
+            # route left that is autopilot going on, and it says so
+            plan = self.plans.get(str(g.install_dir))
+            plan = plan if isinstance(plan, dict) else {}
+
+            def names(v):
+                return [r for r in v if isinstance(r, str)] if isinstance(v, list) else []
+            done = set(names(plan.get("tried")))
+            left = [r for r in names(plan.get("routes")) if r not in done]
+            label = i18n.t("btn.try_rest") if len(left) > 1 else i18n.t("btn.try_route", route=community.route_name(nxt))
+            actions.insert(0, (label, lambda g=g, nxt=nxt: self.try_next(g, nxt), True))
         toast = dict(title=title, text=text, actions=actions, accent=T.OK if working else T.WARN,
                      glyph="check" if working else "warn", timeout=15000)
         if self.hidden_to_tray and self.tray is not None:
-            self.tray.notify(title, text + (f" - open the tool to try {community.route_name(nxt)}" if nxt else ""), warn=not working)
+            self.tray.notify(title, text + (" - " + i18n.t("toast.open_to_try", route=community.route_name(nxt)) if nxt else ""), warn=not working)
             # opening the window from the tray lands on this game with the same answer and offer
             self._pending_open = (g, toast)
         else:
@@ -274,6 +354,13 @@ class WatchControl:
             return "", ""
         return left[0], verdicts.why_next(rep.verdict, community.route_name(route))
 
+    def _busy_with(self) -> str:
+        """The job that runs now, for "busy with ...". "autopilot" is a name."""
+        action = str(getattr(self, "action", "") or "")
+        if action == "autopilot":
+            return action
+        return (i18n.t_or("busy." + action, "") if action else "").rstrip(".") or i18n.t("watch.another_job")
+
     TRY_WAIT = 10.0          # seconds "try <route>" waits for the game's page to be read
 
     def try_next(self, g, route) -> None:
@@ -282,8 +369,7 @@ class WatchControl:
         open: the first version polled forever, and a later visit to the game
         installed with no question asked."""
         if self.busy:
-            self.shell.status(f"busy with {getattr(self, 'action', '') or 'another job'} - "
-                              f"try {community.route_name(route)} when it ends")
+            self.shell.status(i18n.t("watch.busy_try", job=self._busy_with(), route=community.route_name(route)))
             return
         plan = self.plans.get(str(g.install_dir))
         plan = plan if isinstance(plan, dict) else {}
@@ -306,15 +392,41 @@ class WatchControl:
                     self.root.after(200, go)
                     return
                 self._try_token = None
-                self.shell.status(f"{g.name} could not be read in time - press autopilot on its page "
-                                  f"to try {community.route_name(route)}")
+                self.shell.status(i18n.t("watch.slow_try", game=g.name, route=community.route_name(route)))
                 return
             self._try_token = None
             if self.busy:
-                self.shell.status(f"busy with {getattr(self, 'action', '') or 'another job'} - "
-                                  f"try {community.route_name(route)} when it ends")
+                self.shell.status(i18n.t("watch.busy_try", job=self._busy_with(), route=community.route_name(route)))
                 return
             self.autopilot(routes=routes, ask=False)
+        self.root.after(200, go)
+
+    def check_game(self, g) -> None:
+        """The toast's 'did it work?': open the game and read its logs once
+        its page is read - the same wait, and the same give-up, as try_next."""
+        self.open_game(g)
+        token = object()
+        self._try_token = token
+        deadline = time.monotonic() + self.TRY_WAIT
+
+        def go():
+            if self._try_token is not token:
+                return
+            if self.game is not g:
+                self._try_token = None
+                return
+            if self.support is None:
+                if time.monotonic() < deadline:
+                    self.root.after(200, go)
+                    return
+                self._try_token = None
+                self.shell.status(i18n.t("watch.slow_check", game=g.name))
+                return
+            self._try_token = None
+            if self.busy:
+                self.shell.status(i18n.t("watch.busy_check", job=self._busy_with()))
+                return
+            self.diagnose()
         self.root.after(200, go)
 
     def remember_plan(self, g, routes, tried) -> None:
@@ -323,6 +435,11 @@ class WatchControl:
 
     # ------------------------------------------------------------ the tray
     def on_close(self) -> None:
+        # Never the reason the window does not close.
+        try:
+            self.shell.remember_window()
+        except Exception:
+            pass
         if prefs.get("watch_background", False) and self.watch_on() and self.lookout.count():
             from .tray import Tray
             if self.tray is None:
@@ -331,8 +448,8 @@ class WatchControl:
             if self.tray.show():
                 self.hidden_to_tray = True
                 self.root.withdraw()
-                self.tray.notify("still watching", f"{self.lookout.count()} installed games - the answer comes "
-                                                   f"here when one closes")
+                self.tray.notify(i18n.t("toast.still_watching"),
+                                 i18n.tn("toast.still_watching_text", self.lookout.count()))
                 return
         self.quit()
 
@@ -356,9 +473,11 @@ class WatchControl:
 
     def quit(self) -> None:
         if self.busy:
-            # Daemon workers must finish their writes before the Tk loop can exit.
+            # Daemon workers must finish their writes before the Tk loop can
+            # exit; a batch ends with the game it is on.
             self._auto_stop = True
-            self.shell.status("finishing the current job before closing...")
+            self.dlss_queue = []
+            self.shell.status(i18n.t("watch.closing"))
             if not getattr(self, "_quit_pending", False):
                 self._quit_pending = True
                 self.root.after(200, self._finish_close)

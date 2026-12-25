@@ -13,6 +13,7 @@ owner found the first version of this without that rule within a minute.
 """
 from __future__ import annotations
 
+import time
 import tkinter as tk
 
 from . import theme as T
@@ -20,8 +21,11 @@ from .motion import Motion, ink_on, mix
 
 
 class Layer:
-    def __init__(self, tag: str, close, opener: str | None = None, modal: bool = False):
+    def __init__(self, tag: str, close, opener: str | None = None, modal: bool = False, passive: bool = False):
         self.tag, self.close, self.opener, self.modal = tag, close, opener, modal
+        # a toast: on top of the page, but it takes no key and no click that
+        # was not made on it
+        self.passive = passive
 
 
 class Kit:
@@ -30,6 +34,7 @@ class Kit:
         self.motion = motion or Motion(canvas)
         self.layers: list[Layer] = []
         self._handled = False
+        self.click_state = 0        # shift (1) and ctrl (4) held at the last click
         self._tip_job = None
         self._uid = 0
         # Every control drawn, by tag: (kind, label). Lets a test find "install"
@@ -37,6 +42,10 @@ class Kit:
         # every "tick 'X'" in the tool's texts names a real toggle read the
         # window instead of the source.
         self.registry: dict[str, tuple[str, str]] = {}
+        # what a key can press, by tag: the command, and the control behind it
+        # when there is one (it knows whether it is enabled)
+        self.presses: dict[str, object] = {}
+        self.objects: dict[str, object] = {}
         # The bindings this kit made, by tag: the items the tag had when it
         # was bound and (sequence, funcid, role) for each. A tag drawn again
         # (the rail's nav_*, the library's card{i}) was bound again with
@@ -54,9 +63,52 @@ class Kit:
         self._waiting: list = []
         self._up_job = None
         self._down = False
-        canvas.bind("<ButtonPress-1>", lambda _e: setattr(self, "_down", True), add="+")
+        self.down_at = 0.0          # when the button went down, or last moved a slider
+        canvas.bind("<ButtonPress-1>", self._pressed, add="+")
         canvas.bind("<Button-1>", self._background_click, add="+")
         canvas.bind("<ButtonRelease-1>", self._run_waiting, add="+")
+
+    def _pressed(self, _e) -> None:
+        self._down, self.down_at = True, time.monotonic()
+
+    def held(self) -> bool:
+        """The button is down on this canvas: a redraw now would take the
+        pressed control away before it is released. Not for longer than two
+        seconds: a release outside the window may never arrive."""
+        return self._down and time.monotonic() - self.down_at < 2.0
+
+    # ------------------------------------------------------------ keys
+    def stops(self) -> list[str]:
+        """Everything a key can press now, in reading order: what is inside
+        an open layer when there is one."""
+        top = self.top()
+        out = []
+        for tag in self.presses:
+            thing = self.objects.get(tag)
+            if thing is not None and not getattr(thing, "enabled", True):
+                continue
+            box = self.c.bbox(tag)
+            if not box or top is not None and self._layer_of(tag) is not top:
+                continue
+            out.append((round((box[1] + box[3]) / 2 / T.px(26)), box[0], tag))
+        return [tag for _y, _x, tag in sorted(out)]
+
+    def ring(self, tag: str | None) -> None:
+        """Mark the control the keyboard is on."""
+        self.c.delete("kit_ring")
+        box = self.c.bbox(tag) if tag else None
+        if box:
+            g = T.px(3)
+            self.c.create_rectangle(box[0] - g, box[1] - g, box[2] + g, box[3] + g, outline=T.TEXT,
+                                    width=max(2, T.px(2)), tags="kit_ring")
+
+    def press(self, tag: str) -> None:
+        """What a click on it does."""
+        cmd, thing = self.presses.get(tag), self.objects.get(tag)
+        if cmd is not None and getattr(thing, "enabled", True):
+            self._hide_tip()
+            self.click_state = 0
+            self.c.after(1, cmd)
 
     # ------------------------------------------------------------ plumbing
     def uid(self, prefix: str = "k") -> str:
@@ -129,8 +181,9 @@ class Kit:
         c = self.c
         for tag in [t for t in self._binds if not c.find_withtag(t)]:
             self._forget(tag)
-        for tag in [t for t in self.registry if not c.find_withtag(t)]:
-            self.registry.pop(tag, None)
+        for known in (self.registry, self.presses, self.objects):
+            for tag in [t for t in known if not c.find_withtag(t)]:
+                known.pop(tag, None)
         dead = [t for t in self._widgets if not c.find_withtag(t)]
         if not dead:
             return
@@ -166,8 +219,9 @@ class Kit:
             self.layers[:] = [layer for layer in self.layers if self.c.find_withtag(layer.tag)]
 
     def top(self) -> Layer | None:
+        """The layer that has the keyboard and the next click."""
         self._drop_dead()
-        return self.layers[-1] if self.layers else None
+        return next((x for x in reversed(self.layers) if not x.passive), None)
 
     def push(self, layer: Layer) -> None:
         self.layers.append(layer)
@@ -187,9 +241,9 @@ class Kit:
     def pop(self, layer: Layer | None = None, animate: bool = True) -> bool:
         """Close the top layer (or the given one and everything above it)."""
         self._drop_dead()
-        if not self.layers:
+        target = layer or self.top()
+        if target is None:
             return False
-        target = layer or self.layers[-1]
         if target not in self.layers:
             return False
         while self.layers:
@@ -204,7 +258,7 @@ class Kit:
 
     def close_all(self, animate: bool = False) -> None:
         while self.layers:
-            self.pop(animate=animate)
+            self.pop(self.layers[-1], animate=animate)
 
     def _layer_of(self, tag: str) -> Layer | None:
         items = self.c.find_withtag(tag)
@@ -231,10 +285,12 @@ class Kit:
             return
         self.pop()
 
-    def on_click(self, tag: str, cmd, nav: bool = False) -> None:
-        """A click on `tag` runs cmd - after closing whatever is open above it."""
-        def click(_e):
+    def on_click(self, tag: str, cmd, nav: bool = False, key: bool = True) -> None:
+        """A click on `tag` runs cmd - after closing whatever is open above it.
+        With `key`, the keyboard can reach and press it too."""
+        def click(e):
             self._handled = True
+            self.click_state = e.state if isinstance(getattr(e, "state", 0), int) else 0
             top = self.top()
             if top is not None:
                 mine = self._layer_of(tag)
@@ -251,6 +307,8 @@ class Kit:
             # the player" did nothing, then a click on empty space opened it).
             self.when_up(cmd, tag)
         self._bind(tag, "<Button-1>", click, role="click")
+        if key:
+            self.presses[tag] = cmd
 
     def when_up(self, cmd, tag: str = "") -> None:
         """Run `cmd` once the mouse button is up again.
@@ -345,6 +403,12 @@ class Kit:
         self.c.tag_lower(r, t)
         self.c.tag_raise("kit_tip")
 
+    def close(self) -> None:
+        """Before the canvas is destroyed: what still waits for a moment goes."""
+        self._hide_tip()
+        self._waiting = []
+        self._run_waiting()
+
     def _hide_tip(self):
         if self._tip_job:
             self.c.after_cancel(self._tip_job)
@@ -352,6 +416,16 @@ class Kit:
         self.c.delete("kit_tip")
 
     # ------------------------------------------------------------ text
+    def line(self, x, y, s, room, colour=T.MUTED, size=9, tags=()) -> int:
+        """One line cut to `room`. Where it had to be cut, a tip has all of it."""
+        said = T.fit(s, T.mono(size), room)
+        cut = self.uid("line") if said != s else ""
+        item = self.c.create_text(x, y, text=said, fill=colour, font=T.mono(size), anchor="w",
+                                  tags=(*tags, cut) if cut else tags)
+        if cut:
+            self.tip(cut, s)
+        return item
+
     def text(self, x, y, s, colour=T.TEXT, size=10, bold=False, anchor="w",
              tags=(), width=None):
         kw = {"width": width} if width else {}
@@ -411,6 +485,12 @@ class Kit:
         return ids
 
     # ------------------------------------------------------------ buttons
+    @staticmethod
+    def button_width(label: str, glyph=None, size: int = 11) -> int:
+        """What a button needs for its words as they are drawn: in capitals,
+        in the label face, with the icon and the same margin on both sides."""
+        return T.width(label.upper(), T.label(size + 1)) + (T.px(26) if glyph else 0) + 2 * T.px(20)
+
     def button(self, x, y, w, label, cmd=None, glyph=None, kind="secondary",
                accent=T.AMBER, h=None, tags=(), enabled=True, tip="", size=11):
         """kind: primary (filled accent), secondary (raised), ghost, danger."""
@@ -443,8 +523,25 @@ class Kit:
     # ------------------------------------------------------------ menus
     def menu(self, x, y, items, opener=None, width=None, current=None, accent=T.AMBER,
              max_rows=10):
-        """A popup list. items: (label, cmd) or (label, cmd, enabled) or None (rule)."""
+        """A popup list. items: (label, cmd) or (label, cmd, enabled) or
+        (label, cmd, enabled, key hint) or None (rule). A label made with
+        keyed() carries its key hint too."""
         return Menu(self, x, y, items, opener, width, current, accent, max_rows)
+
+    @staticmethod
+    def keyed(label: str, hint: str) -> str:
+        """A menu label with a key hint drawn right-aligned ("ctrl+k"). The
+        hint rides in the label after a tab, so every caller that passes
+        (label, cmd) tuples gets it without a new tuple shape."""
+        return f"{label}\t{hint}" if hint else label
+
+
+def menu_parts(item) -> tuple:
+    """(label, key hint) of a menu item: a 4th element, else a tab in the label."""
+    label, _, hint = str(item[0]).partition("\t")
+    if len(item) > 3 and item[3]:
+        hint = str(item[3])
+    return label, hint
 
 
 class Button:
@@ -453,6 +550,7 @@ class Button:
         self.kit, self.c = kit, kit.c
         self.tag = kit.uid("btn")
         kit.registry[self.tag] = ("button", label or glyph or "")
+        kit.objects[self.tag] = self
         self.x, self.y, self.w, self.h = x, y, w, h
         self.kind, self.accent, self.cmd = kind, accent, cmd
         self.enabled = enabled
@@ -466,8 +564,8 @@ class Button:
         f = T.label(size + 1) if label else T.mono(size)
         self.icon = None
         if glyph and label:
-            tw = T.width(label, f) + T.px(26)
-            left = x + max(T.px(18), (w - tw) / 2)
+            tw = T.width(label.upper(), f) + T.px(26)
+            left = x + max(T.px(10), (w - tw) / 2)
             self.icon = self.c.create_text(left, y + h / 2, text=T.GLYPH.get(glyph, glyph),
                                            font=T.icons(size + 1), anchor="w", tags=tags)
             self.label = self.c.create_text(left + T.px(26), y + h / 2, text=label.upper(), font=f,
@@ -549,6 +647,7 @@ class Dropdown:
         self.kit, self.c = kit, kit.c
         self.tag = kit.uid("dd")
         kit.registry[self.tag] = ("dropdown", label or "")
+        kit.objects[self.tag] = self
         self.x, self.y, self.w = x, y, w
         self.options, self.on_pick, self.accent = options, on_pick, accent
         self.value, self.enabled, self.changed = value, enabled, changed
@@ -561,7 +660,7 @@ class Dropdown:
         self.h = T.px(38)
         self.top = top
         self.box = self.c.create_rectangle(x, top, x + w, top + self.h, fill=T.SURF,
-                                           outline=T.LINE, tags=tags)
+                                           outline=T.EDGE, tags=tags)
         self.edge = self.box          # a changed value outlines the whole box in the accent
         self.lbl = self.c.create_text(x + T.px(14), top + self.h / 2, anchor="w",
                                       font=T.mono(10), tags=tags)
@@ -592,7 +691,7 @@ class Dropdown:
         col = T.DIM if not self.enabled else (self.accent if self.changed else T.TEXT)
         self.c.itemconfigure(self.lbl, text=T.fit(text, f, room), font=f, fill=col)
         self.c.itemconfigure(self.hint, text="")
-        self.c.itemconfigure(self.edge, outline=self.accent if self.changed and self.enabled else T.LINE)
+        self.c.itemconfigure(self.edge, outline=T.LINE if not self.enabled else self.accent if self.changed else T.EDGE)
         self.c.itemconfigure(self.arrow, fill=T.DIM if self.enabled else T.SURF2)
 
     def _hot(self, on):
@@ -632,10 +731,11 @@ class Toggle:
         self.kit, self.c = kit, kit.c
         self.tag = kit.uid("tg")
         kit.registry[self.tag] = ("toggle", label)
+        kit.objects[self.tag] = self
         self.value, self.enabled, self.accent, self.on_change = bool(value), enabled, accent, on_change
         tags = (self.tag,) + tuple(tags)
         s = T.px(18)
-        self.box = self.c.create_rectangle(x, y - s / 2, x + s, y + s / 2, outline=T.LINE,
+        self.box = self.c.create_rectangle(x, y - s / 2, x + s, y + s / 2, outline=T.EDGE,
                                            width=max(1, T.px(1)), tags=tags)
         self.mark = self.c.create_text(x + s / 2, y, text=T.GLYPH["check"], font=T.icons(9),
                                        tags=tags)
@@ -657,14 +757,14 @@ class Toggle:
     def _render(self):
         on, en = self.value, self.enabled
         self.c.itemconfigure(self.box, fill=(self.accent if on else T.SURF) if en else T.SURF,
-                             outline=self.accent if on and en else T.LINE)
+                             outline=T.LINE if not en else self.accent if on else T.EDGE)
         self.c.itemconfigure(self.mark, fill=ink_on(self.accent) if on and en else
                              (T.DIM if on else ""))
         self.c.itemconfigure(self.lbl, fill=(T.TEXT if on else T.MUTED) if en else T.DIM)
 
     def _hot(self, hot):
         if self.enabled and not self.value:
-            self.c.itemconfigure(self.box, outline=T.MUTED if hot else T.LINE)
+            self.c.itemconfigure(self.box, outline=T.TEXT if hot else T.EDGE)
 
     def flip(self):
         if not self.enabled:
@@ -687,12 +787,13 @@ class Slider:
         self.kit, self.c = kit, kit.c
         self.tag = kit.uid("sl")
         kit.registry[self.tag] = ("slider", "")
+        kit.objects[self.tag] = self
         self.x, self.y, self.w = x, y, w
         self.lo, self.hi, self.step = lo, hi, step
         self.value, self.enabled, self.accent, self.on_change, self.fmt = value, enabled, accent, on_change, fmt
         tags = (self.tag,) + tuple(tags)
         t = T.px(4)
-        self.track = self.c.create_rectangle(x, y - t / 2, x + w, y + t / 2, fill=T.SURF2,
+        self.track = self.c.create_rectangle(x, y - t / 2, x + w, y + t / 2, fill=T.EDGE if enabled else T.SURF2,
                                              outline="", tags=tags)
         self.fill = self.c.create_rectangle(x, y - t / 2, x, y + t / 2, outline="", tags=tags)
         r = T.px(9)
@@ -707,6 +808,7 @@ class Slider:
         kit._bind(self.tag, "<Button-1>", self._press, role="click")
         kit._bind(self.tag, "<B1-Motion>", self._drag, role="drag")
         kit._bind(self.tag, "<ButtonRelease-1>", self._release, role="release")
+        kit.presses[self.tag] = lambda: None     # a stop for the keyboard: the arrows move it
 
     def _render(self):
         k = (self.value - self.lo) / max(1, self.hi - self.lo)
@@ -736,12 +838,22 @@ class Slider:
     def _drag(self, e):
         if not self.enabled:
             return
+        self.kit.down_at = time.monotonic()
         v = max(self.lo, min(self.hi, self._value_at(e)))
         if v != self.value:
             self.value = v
             self._render()
             if self.on_change:
                 self.on_change(v, False)
+
+    def nudge(self, steps: int) -> None:
+        """An arrow key: one step, kept at once."""
+        v = max(self.lo, min(self.hi, self.value + steps * self.step))
+        if self.enabled and v != self.value:
+            self.value = v
+            self._render()
+            if self.on_change:
+                self.on_change(v, True)
 
     def _release(self, _e):
         if self.enabled and self.on_change:
@@ -788,6 +900,11 @@ class Field:
         kit.on_click(self.tag + "x", self.reset)
         kit.hover(self.tag, cursor="xterm")
         kit._bind(self.tag, "<Button-1>", lambda _e: self.entry.focus_set())
+        # Ctrl+K (the palette): the Entry class binding deletes to the end of
+        # the line, and it runs before the window's own - the field answers
+        # first and stops it there
+        for seq in ("<Control-k>", "<Control-K>"):
+            self.entry.bind(seq, self._ctrl_k)
         self.on_change, self.on_enter = on_change, on_enter
         if value:
             self.entry.insert(0, value)
@@ -843,6 +960,12 @@ class Field:
             self.c.event_generate("<Escape>")
         return "break"
 
+    def _ctrl_k(self, _e=None):
+        cb = getattr(self.kit, "ctrl_k", None)
+        if callable(cb):
+            cb()
+        return "break"
+
     def reset(self):
         focused = self.c.focus_get() is self.entry
         self._show_placeholder(False)
@@ -870,7 +993,9 @@ class Field:
 
 
 class Menu:
-    """A popup list under a control. Scrolls when it is long."""
+    """A popup list under a control. It stays inside the window: it opens
+    upwards when there is more room there, and scrolls when it is longer than
+    the view. The arrow keys, Home, End and Return work in it."""
 
     def __init__(self, kit, x, y, items, opener, width, current, accent, max_rows):
         self.kit, self.c = kit, kit.c
@@ -881,69 +1006,150 @@ class Menu:
         self.tag = kit.uid("menu")
         self.items = items
         self.current, self.accent = current, accent
-        self.row = T.px(34)
+        self.at = None                  # the row the keyboard is on
+        self.row, self.gap = T.px(34), T.px(13)
         f = T.mono(10)
-        self.w = width or max(T.px(180), max((T.width(i[0], f) for i in items if i), default=0) + T.px(60))
-        self.rows = min(len(items), max_rows)
+
+        def wanted(i):
+            label, hint = menu_parts(i)
+            return T.width(label, f) + (T.width(hint, T.mono(9)) + T.px(28) if hint else 0)
+        self.w = width or max(T.px(180), max((wanted(i) for i in items if i), default=0) + T.px(60))
+        c, edge = self.c, T.px(8)
+        vy1, vy2 = c.canvasy(0), c.canvasy(c.winfo_height())
+        vx2 = c.canvasx(c.winfo_width())
+        if vy2 - vy1 < 4 * self.row:        # the window has no size yet
+            vy2 = vy1 + T.px(600)
+        self.h = sum(self._tall(i) for i in items[:max_rows]) + edge
+        if y + self.h > vy2 - edge:
+            box = c.bbox(opener) if opener else None
+            if box is None:
+                y = max(vy1 + edge, vy2 - edge - self.h)      # a menu at the pointer moves up
+            elif box[1] - vy1 > vy2 - y:
+                self.h = min(self.h, box[1] - vy1 - edge)
+                y = box[1] - self.h - T.px(2)
+            self.h = min(self.h, vy2 - edge - y)
+        x = max(c.canvasx(0), min(x, vx2 - self.w - edge))
+        self.x, self.y = x, y
         self.offset = 0
-        h = self.rows * self.row + T.px(8)
-        vy1 = self.c.canvasy(0)
-        vy2 = self.c.canvasy(self.c.winfo_height())
-        vx2 = self.c.canvasx(self.c.winfo_width())
-        if y + h > vy2 - T.px(8) and y - h - T.px(50) > vy1:
-            y = y - h - T.px(46)          # open upwards when there is no room below
-        x = min(x, vx2 - self.w - T.px(8))
-        self.x, self.y, self.h = x, y, h
-        if current is not None and current >= self.rows:
-            self.offset = min(current - self.rows // 2, len(items) - self.rows)
+        if current is not None:
+            self._show_row(current)
         layer = Layer(self.tag, self._close, opener=opener)
         layer.wheel = self._wheel_if_inside
+        layer.key = self.key
         kit.push(layer)
         # A real Entry on the canvas always paints above canvas items, so a
         # menu over a search box had the box cut through it: hide what the
         # menu covers while it is open.
-        self.covered = [i for i in self.c.find_overlapping(x, y, x + self.w, y + h)
+        self.covered = [i for i in self.c.find_overlapping(x, y, x + self.w, y + self.h)
                         if self.c.type(i) == "window" and self.c.itemcget(i, "state") != "hidden"]
         for i in self.covered:
             self.c.itemconfigure(i, state="hidden")
         self._draw()
 
+    def _tall(self, item) -> int:
+        return self.gap if item is None else self.row
+
+    def _shown(self, offset: int) -> int:
+        """How many rows fit from `offset` on."""
+        room, n = self.h - T.px(8), 0
+        for item in self.items[offset:]:
+            room -= self._tall(item)
+            if room < 0:
+                break
+            n += 1
+        return max(1, n)
+
+    def _last_offset(self) -> int:
+        return next((o for o in range(len(self.items)) if o + self._shown(o) >= len(self.items)), 0)
+
+    def _show_row(self, i: int) -> None:
+        if i < self.offset:
+            self.offset = i
+        while i >= self.offset + self._shown(self.offset):
+            self.offset += 1
+
     def _draw(self):
         c, tag = self.c, self.tag
         c.delete(tag)
         x, y, w = self.x, self.y, self.w
-        c.create_polygon(T.tag_points(x, y, x + w, y + self.h), fill=T.SURF2, outline=T.LINE, tags=tag)
-        visible = self.items[self.offset:self.offset + self.rows]
-        for i, item in enumerate(visible):
-            idx = self.offset + i
-            ry = y + T.px(4) + i * self.row
+        c.create_polygon(T.tag_points(x, y, x + w, y + self.h), fill=T.SURF2, outline=T.EDGE, tags=tag)
+        rows = self._shown(self.offset)
+        ry = y + T.px(4)
+        for idx in range(self.offset, self.offset + rows):
+            item = self.items[idx]
             if item is None:
-                c.create_line(x + T.px(10), ry + self.row / 2, x + w - T.px(10), ry + self.row / 2,
+                c.create_line(x + T.px(10), ry + self.gap / 2, x + w - T.px(10), ry + self.gap / 2,
                               fill=T.LINE, tags=tag)
+                ry += self.gap
                 continue
-            label, cmd = item[0], item[1]
-            enabled = item[2] if len(item) > 2 else True
+            cmd = item[1]
+            label, hint = menu_parts(item)
+            enabled = self._enabled(item)
             rt = f"{tag}r{idx}"
-            r = c.create_rectangle(x + 1, ry, x + w - 1, ry + self.row, fill=T.SURF2, outline="",
+            rest = T.LINE if idx == self.at else T.SURF2
+            r = c.create_rectangle(x + 1, ry, x + w - 1, ry + self.row, fill=rest, outline="",
                                    tags=(tag, rt))
             cur = idx == self.current
             col = self.accent if cur else (T.TEXT if enabled else T.DIM)
-            c.create_text(x + T.px(14), ry + self.row / 2, text=T.fit(label, T.mono(10, cur), w - T.px(48)),
+            hint_w = T.width(hint, T.mono(9)) + T.px(20) if hint else 0
+            c.create_text(x + T.px(14), ry + self.row / 2,
+                          text=T.fit(label, T.mono(10, cur), w - T.px(48) - hint_w),
                           fill=col, font=T.mono(10, cur), anchor="w", tags=(tag, rt))
+            if hint and not cur:
+                # the key that does the same, where the check mark would go
+                c.create_text(x + w - T.px(14), ry + self.row / 2, text=hint, font=T.mono(9), fill=T.DIM,
+                              anchor="e", tags=(tag, rt, f"{rt}k"))
+                self.kit.registry[f"{rt}k"] = ("mark", f"key {hint}")
             if cur:
                 c.create_text(x + w - T.px(14), ry + self.row / 2, text=T.GLYPH["check"],
                               font=T.icons(9), fill=self.accent, anchor="e", tags=(tag, rt))
             if enabled:
                 self.kit.hover(rt, lambda r=r: c.itemconfigure(r, fill=T.LINE),
-                               lambda r=r: c.itemconfigure(r, fill=T.SURF2))
+                               lambda r=r, rest=rest: c.itemconfigure(r, fill=rest))
                 self.kit._bind(rt, "<Button-1>", lambda _e, cmd=cmd: self._pick(cmd), role="click")
-        if len(self.items) > self.rows:
-            k = self.offset / (len(self.items) - self.rows)
-            th = self.h * self.rows / len(self.items)
-            ty = y + (self.h - th) * k
+            ry += self.row
+        if rows < len(self.items):
+            th = self.h * rows / len(self.items)
+            ty = y + (self.h - th) * self.offset / max(1, self._last_offset())
             c.create_rectangle(x + w - T.px(4), ty, x + w - T.px(1), ty + th, fill=T.MUTED,
                                outline="", tags=tag)
         c.tag_raise(tag)
+
+    @staticmethod
+    def _enabled(item) -> bool:
+        return bool(item) and (item[2] if len(item) > 2 else True)
+
+    def key(self, e) -> bool:
+        """The arrows, Home, End and Return."""
+        can = [i for i, item in enumerate(self.items) if self._enabled(item)]
+        if not can:
+            return False
+        ks = e.keysym
+        if ks in ("Return", "KP_Enter", "space"):
+            if self.at is None:
+                return False
+            self._pick(self.items[self.at][1])
+            self.kit._handled = False
+            return True
+        here = self.at if self.at is not None else self.current
+        if ks == "Down":
+            to = next((i for i in can if here is None or i > here), can[0])
+        elif ks == "Up":
+            to = next((i for i in reversed(can) if here is None or i < here), can[-1])
+        elif ks in ("Home", "End"):
+            to = can[0] if ks == "Home" else can[-1]
+        else:
+            return False
+        self.at = to
+        self._show_row(to)
+        self._draw()
+        return True
+
+    def scroll(self, rows: int) -> None:
+        to = max(0, min(self._last_offset(), self.offset + rows))
+        if to != self.offset:
+            self.offset = to
+            self._draw()
 
     def _wheel_if_inside(self, e) -> bool:
         """The wheel over an open menu scrolls the menu, never the page."""
@@ -954,10 +1160,7 @@ class Menu:
             return False
         if not (self.x <= x <= self.x + self.w and self.y <= y <= self.y + self.h):
             return False
-        if len(self.items) > self.rows:
-            step = -1 if e.delta > 0 else 1
-            self.offset = max(0, min(len(self.items) - self.rows, self.offset + step))
-            self._draw()
+        self.scroll(-1 if e.delta > 0 else 1)
         return True
 
     def _pick(self, cmd):

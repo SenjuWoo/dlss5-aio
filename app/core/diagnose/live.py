@@ -35,6 +35,13 @@ _FAIL_WORDS = {"evaluate": "evaluates", "command list": "command lists",
 # later, so anything outside this window is another launch.
 _TIE_BEFORE, _TIE_AFTER = 5.0, 120.0
 
+# The bridge's own count when it is asked to say what the game did with DLSS
+# (#862: RPCS3 asked for nothing, and the verdict said "turn DLSS on").
+_BRIDGE_ASKED_NONE = re.compile(r"CreateFeature calls: 0, EvaluateFeature calls: 0")
+# The Vulkan mirror's note when ReShade's effect runtime is a D3D12 one
+# (#1014): the game draws with Direct3D 12, where the bridge takes no call.
+_BRIDGE_ON_D3D12 = re.compile(r"\[vkmirror\] ReShade created an effect runtime on D3D12")
+
 
 @dataclass
 class BridgeRun:
@@ -50,6 +57,8 @@ class BridgeRun:
     path: str = "bridge"          # the stop's own tag: bridge, synth or vkmirror
     crashed: bool = False         # the crash handler's block is the stop
     called: bool = False          # the log shows the game calling DLSS
+    asked_none: bool = False      # the bridge counted no call at all
+    on_d3d12: bool = False        # ReShade's runtime was on D3D12 (vkmirror says so)
     recorded: int = 0             # Vulkan mirror frames recorded, not yet delivered
     refused: str = ""             # NGX's answer to CreateFeature, when it refused
     failed: list = field(default_factory=list)   # evaluate failures after it
@@ -87,6 +96,8 @@ def read_bridge(text: str) -> BridgeRun | None:
         return None
     run = BridgeRun(version=att.group(2), attached=att.group(0).strip())
     run.called = bool(_BRIDGE_CALLED.search(text))
+    run.asked_none = bool(_BRIDGE_ASKED_NONE.search(text)) and not run.called
+    run.on_d3d12 = bool(_BRIDGE_ON_D3D12.search(text))
     refused = list(_BRIDGE_CREATE_FAILED.finditer(text))
     if refused:
         run.refused = f"{refused[-1].group(1)}, {refused[-1].group(2).rstrip(',')}"
@@ -309,6 +320,23 @@ def _bridge_verdict(rep: Report, run: BridgeRun, panel: str, rtext: str,
                       f"delivered yet.",
                 "It counts delivered frames every 600, after their evaluate "
                 "finished.")
+    if not n and run.on_d3d12 and not run.called and not synthetic:
+        # #1014 (Atomic Heart, read as DX11 from its d3d11 import): the game
+        # drew with D3D12, the bridge counted no call, and the person saw
+        # the pass switch with F6. On D3D12 the DLSS 5 add-on hooks the
+        # game's own DLSS call itself - the native route - and the bridge,
+        # which carries a DirectX 11 game's call, has nothing to take.
+        rep.add(INFO, "The game drew with Direct3D 12 in this launch.",
+                f"{BRIDGE_LOG} says ReShade's effect runtime was on D3D12 and "
+                f"the bridge counted no DLSS call. The bridge carries a "
+                f"DirectX 11 game's DLSS call; on Direct3D 12 the DLSS 5 "
+                f"add-on takes the game's own call by itself, with no bridge. "
+                f"That is the native route.")
+        rep.verdict = ("The game ran on Direct3D 12, where the DLSS 5 add-on "
+                       "takes the game's own DLSS call without the bridge - "
+                       "install the native route for this game; if F6 already "
+                       "switches the pass, the add-on is doing it.")
+        return True
     if not n:
         # The "no frame log" line is gone for this launch, so the verdict
         # cannot say the route logs none (gate 2.0.7).
@@ -316,11 +344,24 @@ def _bridge_verdict(rep: Report, run: BridgeRun, panel: str, rtext: str,
                        f"the {own_panel} says why, and 'report a bug' carries "
                        f"{BRIDGE_LOG}."
                        if run.called else
+                       # A synthetic contract is for games that make no
+                       # call, so "no call" alone does not blame the game
+                       # (gate 2.1.0); the feeder needs no call at all.
+                       f"The bridge counted no DLSS call and delivered no "
+                       f"frame - the {own_panel} says why. The feeder route "
+                       f"draws its own frame and needs no call."
+                       if synthetic and run.asked_none else
                        f"The bridge attached and delivered no frame from the "
                        f"driver's optical flow - the {own_panel} says why."
                        if synthetic else
-                       f"The bridge attached and delivered no frame - turn DLSS "
-                       f"on in the game's menu, then check the {own_panel}.")
+                       # Not "turn DLSS on": it was on for #637, with Ray
+                       # Reconstruction - which replaces Super Resolution,
+                       # the one call the bridge takes over.
+                       f"The bridge attached and delivered no frame - its log "
+                       f"shows no DLSS Super Resolution call from the game. In "
+                       f"the game's menu turn DLSS on and, if it has Ray "
+                       f"Reconstruction, turn that off, then check the "
+                       f"{own_panel}.")
         return True
     rep.verdict = (f"The bridge delivered {frames}; whether the neural pass "
                    f"drew them is in no log - switch the pass off and on in "
@@ -351,6 +392,7 @@ def _bridge_excerpt(text: str, n: int = 6, budget: int = 900,
     # what made "the game called DLSS" true, or the replay says "turn it on"
     called = [i for i, ln in enumerate(lines)
               if _BRIDGE_CALLED.search(ln) and not _BRIDGE_FAILED.search(ln)]
+    asked = [i for i, ln in enumerate(lines) if _BRIDGE_ASKED_NONE.search(ln)]
     crash = [j for i, ln in enumerate(lines) if "### CRASH RECORDED ###" in ln
              for j in range(i, min(i + 4, len(lines)))]
     # Most important first: what is dropped over budget is the end of this,
@@ -361,7 +403,7 @@ def _bridge_excerpt(text: str, n: int = 6, budget: int = 900,
     # The highest frame count goes before them, or a long stop line pushed
     # it out and the replay read "before it delivered a frame".
     firm = ([0] + frames[-1:] + so_far[-1:] + crash[:4] + stops[-4:] + frames[:1]
-            + called[-1:] + failed[-2:] + stats[-1:])
+            + called[-1:] + asked[-1:] + failed[-2:] + stats[-1:])
     keep = list(dict.fromkeys(firm + stats[-3:-1]
                               + list(range(len(lines) - 1, max(0, len(lines) - n) - 1, -1))))
 

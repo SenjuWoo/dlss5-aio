@@ -6,7 +6,6 @@ hashes, VERSIONINFO parsing, backup records and OS locks are real.
 import os
 import subprocess
 import sys
-import os
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 import tempfile
 import threading
@@ -16,9 +15,10 @@ from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
-sys.path.insert(0, str(APP / "_tools"))
+sys.path[:0] = [str(APP / "_tools"), str(APP / "tests")]
 from fake_pe import dll
-from core import dlss, dlssupdate as du, gamelock, games, net, pe, prefs
+from core import dlss, dlssupdate as du, gamelock, games, pe, prefs
+from test_aio_fix_recovery import Crash, Killed
 
 
 class RuntimeIntegration(unittest.TestCase):
@@ -80,6 +80,38 @@ class RuntimeIntegration(unittest.TestCase):
         self.assertEqual(target.read_bytes(), source.read_bytes())
         self.assertEqual(sentinel.read_bytes(), b"unclaimed previous file")
 
+    def test_an_update_that_was_killed_anywhere_ends_at_the_game_s_newest_file(self):
+        old, new, points, base = dll("1.0.0", size=8192), dll("1.5.0", size=8192), set(), self.root
+        for at in range(1, 9):
+            for patched in (False, True):
+                for later in ("restore", "update"):
+                    with self.subTest(at=at, patched=patched, later=later), \
+                            patch.object(du.runtimecatalog, "resolve", self.resolve):
+                        self.root = base / f"{at}-{patched}-{later}"
+                        target = self.runtime("dlss")
+                        self.game = games.Game("Fixture game", self.root, self.root / "Game.exe", 64, "DX12")
+                        self.game.exe.write_bytes(dll("1.0.0", size=8192))
+                        try:
+                            with Killed(self.root, at):
+                                du.update(self.game, catalog=self.catalog("dlss"))
+                        except Crash:
+                            points.add(at)
+                        du._digests.clear()
+                        if patched:
+                            target.write_bytes(new)
+                            self.game.exe.write_bytes(dll("1.0.1", size=8300))
+                        if later == "update":
+                            self.assertEqual(du.update(self.game, catalog=self.catalog("dlss")).error, "")
+                            self.assertEqual(pe.file_version(target), "2.0.0")
+                        rep = du.restore(self.game)
+                        self.assertTrue(rep.ok, rep.error)
+                        self.assertEqual(target.read_bytes(), new if patched else old)
+                        self.assertEqual(du.load_record(self.game), [])
+                        self.assertFalse(du._ours(target).exists())
+                        for p in self.root.glob("*" + du.DISPLACED_SUFFIX + "*"):
+                            self.assertEqual((patched, p.read_bytes()), (True, old))
+        self.assertGreaterEqual(len(points), 3)
+
     def test_hardlinked_lock_never_changes_the_other_file(self):
         folder = self.root / "linked-lock-game"
         folder.mkdir()
@@ -129,6 +161,67 @@ class RuntimeIntegration(unittest.TestCase):
         self.assertFalse(report.error, report.error)
         for path in targets:
             self.assertEqual(path.read_bytes(), original[path])
+
+    def test_a_file_another_program_holds_is_named(self):
+        import ctypes
+        held, free = self.runtime("dlssg", "1.0.0"), self.runtime("dlss", "1.0.0")
+        catalog = self.catalog("dlss", "dlssg")
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.CreateFileW.restype = ctypes.c_void_p
+
+        def alone(path):
+            handle = api.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)     # shares nothing
+            self.assertNotEqual(handle, ctypes.c_void_p(-1).value)
+            return ctypes.c_void_p(handle)
+        with patch.object(du.runtimecatalog, "resolve", side_effect=self.resolve):
+            handle = alone(held)
+            try:
+                report = du.update(self.game, catalog=catalog)
+            finally:
+                api.CloseHandle(handle)
+            self.assertEqual(len(report.done), 1)
+            self.assertFalse(report.ok)
+            self.assertIn("nvngx_dlssg.dll: open in another program", report.error)
+            handle = alone(free)
+            try:
+                report = du.update(self.game, ("dlss",), catalog=catalog)
+            finally:
+                api.CloseHandle(handle)
+        self.assertEqual((report.done, report.notes), ([], []))      # not "changed since the update"
+        self.assertIn("nvngx_dlss.dll: open in another program", report.error)
+        self.assertEqual(len(du.load_record(self.game)), 1)
+
+    def two_builds(self):
+        row = {"url": "https://example.invalid/fixture", "raw": "nvngx_dlss.dll"}
+        return {"dlss": [dict(row, label="2.0.0 (NVIDIA SDK)", version="2.0.0", source="NVIDIA/DLSS@1"),
+                         dict(row, label="2.0.0 (RHI community mirror)", version="2.0.0", source="mirror"),
+                         dict(row, label="1.5.0 (NVIDIA SDK)", version="1.5.0", source="NVIDIA/DLSS@2")]}
+
+    def test_an_older_build_goes_in_stays_in_and_comes_out_again(self):
+        target = self.runtime("dlss", "1.0.0")
+        own = target.read_bytes()
+        catalog = self.two_builds()
+        self.assertEqual(du.builds(catalog), ["2.0.0", "1.5.0"])
+
+        def resolve(build, family, progress=None):
+            got = self.builds / f"{build['version']}.dll"
+            got.write_bytes(dll(build["version"], size=8192))
+            return got
+        with patch.object(du.runtimecatalog, "resolve", side_effect=resolve):
+            self.assertTrue(du.update(self.game, catalog=catalog).done)
+            self.assertEqual(pe.file_version(target), "2.0.0")
+            self.assertFalse(du.held(self.game))
+            report = du.update(self.game, ("dlss",), "1.5.0", catalog=catalog)
+            self.assertEqual((len(report.done), report.error), (1, ""))
+            self.assertEqual(pe.file_version(target), "1.5.0")
+            self.assertTrue(du.held(self.game))          # or "update all" would undo it
+            again = du.update(self.game, ("dlss",), "1.5.0", catalog=catalog)
+            self.assertEqual((again.done, len(again.skipped)), ([], 1))
+            du.set_held(self.game, False)
+            self.assertTrue(du.update(self.game, ("dlss",), "2.0.0", catalog=catalog).done)
+            self.assertFalse(du.held(self.game))
+        self.assertFalse(du.restore(self.game).error)
+        self.assertEqual(target.read_bytes(), own)
 
     def test_same_version_personal_edit_during_download_is_preserved(self):
         target = self.runtime("xess")

@@ -69,7 +69,7 @@ def run(label: str, src: Path, exename: str, nested: bool):
     rep = installer.install(g, installer.Options(),
                             on_log=lambda t: print("   ", t))
     print(f"\n  --- files written ({len(rep.written)}) ---")
-    items = show_tree(root)
+    show_tree(root)
 
     idir = g.install_dir
     proxy = installer._proxy_name(g.api)

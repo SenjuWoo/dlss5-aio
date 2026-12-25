@@ -13,7 +13,7 @@ runtime came from and refuses to start (#287):
 
 A program that does not check simply runs on a C runtime, a zlib or a
 libcrypto it was not built against. So the programs that bring no runtime
-of their own - a game, the video player, yt-dlp, ffmpeg, ffprobe - start
+of their own - a game, a helper beside it - start
 through popen() and run() here (Windows' own tools - tar, tasklist,
 powershell, cmd, explorer - and 7-Zip beside its own DLLs do not): the DLL
 directory is lifted for the moment the child is created and put back, and
@@ -72,9 +72,8 @@ def run(args, *, input=None, capture_output=False, timeout=None, check=False,
     """subprocess.run for a program that is not this tool.
 
     The DLL directory is lifted while the program is CREATED, not while it
-    is waited for: the first version held the lock for the whole of an
-    `ffmpeg -list_devices` (up to 20 s behind a hung camera driver), and
-    'open player' on the Tk thread waited behind it with the window frozen.
+    is waited for: a second start waiting behind a slow program froze the
+    window.
     This is the body of subprocess.run. LIMIT: capture_output together with
     an explicit stdout/stderr is not refused as the original refuses it.
     """

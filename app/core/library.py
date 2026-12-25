@@ -74,6 +74,9 @@ def _to_json(g) -> dict:
         "candidates": [str(c) for c in (g.candidates or [])],
         "error": g.error,
         "exe_warning": g.exe_warning,
+        "partial": g.partial,
+        "appid": g.appid,
+        "exe_from": g.exe_from,
         "install_root": str(g.install_root) if g.install_root else None,
         "kind": g.kind,
         "stamp": _stamp(g),
@@ -97,9 +100,12 @@ def _from_json(d: dict):
         exe_warning=d.get("exe_warning") or "",
         install_root=Path(d["install_root"]) if d.get("install_root") else None,
         kind=d.get("kind") or "game",
+        partial=bool(d.get("partial")),
+        appid=int(d.get("appid") or 0),
+        exe_from=d.get("exe_from") or "",
     )
     if g.exe_warning:
-        g.bitness = games.bitness_override(g.folder)
+        g.bitness = games.protected_bitness(g.folder)
         g.api = g.api_detected or "?"
     # A graphics API set by hand lives in the settings,
     # not in the library, and it has to win here exactly as it wins in
@@ -112,6 +118,8 @@ def _from_json(d: dict):
         forced = ""
     if forced:
         g.api = forced
+        if g.error == games.DESKTOP_APP:
+            g.error = ""
         g.api_why = f"set by hand (detected {g.api_detected or '?'})"
     # An emulator profile is a live object with its own config paths; it is
     # not written out, it is found again from the executable.
@@ -191,7 +199,9 @@ def load(version: str, sm) -> tuple[list, dict, list] | None:
             out.append(g)
             # Protection can change without an EXE timestamp change; also
             # recheck manual metadata rather than reuse a compatibility row.
-            if g.exe_warning or _stamp(g) != [list(x) if x else None for x in (d.get("stamp") or [])]:
+            # A game whose search ran out of time is read once more; enrich()
+            # takes the mark off, so this happens once.
+            if g.exe_warning or g.partial or _stamp(g) != [list(x) if x else None for x in (d.get("stamp") or [])]:
                 changed.append(g)             # changed on disk: read it again
                 continue
             r = raw.get(_key(g))

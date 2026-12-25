@@ -7,7 +7,6 @@ import stat
 import struct
 import subprocess
 import sys
-import os
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 import tempfile
 import threading
@@ -222,9 +221,11 @@ class NetworkBoundaries(unittest.TestCase):
             process = real_popen(*args, **kwargs)
             children.append(process)
             return process
-        for code, expected in (("import sys,time;sys.stdout.write('x'*4096);sys.stdout.flush();time.sleep(30)", net.WrongContent),
-                               ("import time;time.sleep(30)", subprocess.TimeoutExpired)):
-            with self.subTest(expected=expected), patch.object(optiscaler.subprocess, "Popen", side_effect=launch), patch.object(net, "MAX_TEXT", 64), patch.object(optiscaler.threading, "Timer", side_effect=lambda seconds, callback: real_timer(0.1, callback)):
+        # the first has to start and write before its time is up, also on a busy PC
+        for code, expected, limit in (
+                ("import sys,time;sys.stdout.write('x'*4096);sys.stdout.flush();time.sleep(30)", net.WrongContent, 20),
+                ("import time;time.sleep(30)", subprocess.TimeoutExpired, 0.1)):
+            with self.subTest(expected=expected), patch.object(optiscaler.subprocess, "Popen", side_effect=launch), patch.object(net, "MAX_TEXT", 64), patch.object(optiscaler.threading, "Timer", side_effect=lambda seconds, callback, limit=limit: real_timer(limit, callback)):
                 with self.assertRaises(expected):
                     optiscaler._unpacker_output([sys.executable, "-c", code], 0)
             self.assertIsNotNone(children[-1].poll())
@@ -352,17 +353,14 @@ class NetworkBoundaries(unittest.TestCase):
         game = self.game()
         self.remix_record(game, original=b"original")
         (game / "d3d9.dll").write_bytes(b"personal edit")
-        with self.assertRaisesRegex(remixdl.NotAModError, "Recovery incomplete"):
-            remixdl.remove(game)
-        self.assertEqual((game / "d3d9.dll").read_bytes(), b"personal edit")
-        self.assertTrue((game / remixdl.RECORD).is_file())
-        (game / "d3d9.dll").write_bytes(b"installed")
         with patch.object(remixdl, "_copy", side_effect=OSError("locked")):
             with self.assertRaisesRegex(remixdl.NotAModError, "Recovery incomplete"):
                 remixdl.remove(game)
         self.assertTrue((game / remixdl.RECORD).is_file())
+        self.assertEqual((game / "d3d9.dll").read_bytes(), b"personal edit")
         remixdl.remove(game)
         self.assertEqual((game / "d3d9.dll").read_bytes(), b"original")
+        self.assertEqual([p.read_bytes() for p in game.glob("*displaced*")], [b"personal edit"])
         self.assertFalse((game / remixdl.RECORD).exists())
 
     def test_remix_install_is_journaled_and_rolls_back_on_copy_failure(self):
@@ -395,7 +393,7 @@ class NetworkBoundaries(unittest.TestCase):
         self.assertFalse((game / ".trex").exists())
 
     def test_report_text_removes_private_identity_paths_credentials_and_addresses(self):
-        raw = (r"Cannot load 'C:\Users\PrivatePerson\Games\Game Name\proxy.dll': Access denied. "
+        raw = (r"Cannot load 'C:\Users\PrivatePerson\Games\Game Name\proxy.dll': Access denied. "  # an invented name - assumption-gate: ok
                r"UNC '\\server\PrivatePerson\saved.log' "
                "Unix '/home/PrivatePerson/Game Name/log.txt' "
                "PrivatePerson private@example.invalid 192.0.2.42 2001:db8::dead:beef "
@@ -416,11 +414,15 @@ class NetworkBoundaries(unittest.TestCase):
         from core.diagnose import body
         game = SimpleNamespace(name="fixture", exe=Path("fixture.exe"), folder=self.root / "private-game",
                                bit_label="64-bit", api="DX11", api_why="")
-        profile = r"C:\Users\PrivatePerson\AppData\Local\dlss5-aio\aio.log"
-        with patch.object(body, "_loaded_block", return_value=""), patch.object(body, "_start_lines", return_value=""), patch.object(body, "_tool_log_lines", return_value=[r"Failed C:\Users\PrivatePerson\secret.log"]), patch.dict(os.environ, {"USERNAME": "PrivatePerson"}):
+        profile = r"C:\Users\PrivatePerson\AppData\Local\dlss5-aio\aio.log"  # an invented name - assumption-gate: ok
+        logged = [r"Failed C:\Users\PrivatePerson\secret.log"]  # an invented name - assumption-gate: ok
+        with patch.object(body, "_loaded_block", return_value=""), \
+                patch.object(body, "_start_lines", return_value=""), \
+                patch.object(body, "_tool_log_lines", return_value=logged), \
+                patch.dict(os.environ, {"USERNAME": "PrivatePerson"}):
             report = body.issue_body("2.0.1", "RTX fixture", 89, "fixture", game, "feeder", None,
                                      "fixture tail", profile, None,
-                                     last_error=r"Access denied: 'C:\Users\PrivatePerson\private.dll'",
+                                     last_error=r"Access denied: 'C:\Users\PrivatePerson\private.dll'",  # an invented name - assumption-gate: ok
                                      answers={"started": "yes", "happened": "PrivatePerson saw the game close"})
         self.assertNotIn("PrivatePerson", report)
         self.assertNotIn("C:\\Users", report)
@@ -429,7 +431,7 @@ class NetworkBoundaries(unittest.TestCase):
         self.assertIn("aio.log", report)
 
     def test_shared_result_redacts_prefilled_title_body_and_record_before_url(self):
-        rec = {"v": 1, "result": "failed", "game": r"C:\Users\PrivatePerson\Game",
+        rec = {"v": 1, "result": "failed", "game": r"C:\Users\PrivatePerson\Game",  # an invented name - assumption-gate: ok
                "exe": "fixture.exe", "route": "feeder", "gpu": "RTX fixture", "tool": "2.0.1"}
         with patch.dict(os.environ, {"USERNAME": "PrivatePerson"}):
             url = community.issue_url(rec, "PrivatePerson error https://account:credential@publisher.invalid/build?token=private")

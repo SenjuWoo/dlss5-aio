@@ -1,6 +1,6 @@
 # Runtime sources and verified versions
 
-Runtime snapshot rechecked October 30, 2026 against the publishers' own repositories (NVIDIA/DLSS v310.9.16, AMD FidelityFX SDK 2.4.0, intel/xess v3.0.2); download and recovery boundaries re-audited October 15 for v2.0.1. Since 2.2.0 the app also asks the publishers itself, see "Live refresh" below. Runtime maintenance and DLSS 5 neural rendering are separate workflows: replacing a DLL updates an existing compatible integration; it cannot create one.
+Runtime snapshot rechecked December 24, 2026 against the publishers' own repositories: NVIDIA/DLSS v310.9.16, AMD FidelityFX SDK 2.4.0 and intel/xess v3.0.2 are still the newest releases, so the built-in list did not change for 3.0.0. Download and recovery boundaries were audited again for 3.0.0, see [AUDIT.md](AUDIT.md). Since 2.2.0 the app also asks the publishers itself, see "Live refresh" below. Runtime maintenance and DLSS 5 neural rendering are separate workflows: replacing a DLL updates an existing compatible integration; it cannot create one.
 
 ## What is available
 
@@ -25,9 +25,9 @@ The catalog in [`app/core/runtimecatalog.py`](https://github.com/SenjuWoo/dlss5-
 
 - [NVIDIA/DLSS at `9981c6350dc58c0ce21f024fd65e31e851c31689`](https://github.com/NVIDIA/DLSS/tree/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel): SDK 310.9.16, the current SR/RR/FG builds.
 - [AMD FidelityFX at `7539ae8b6568ad29ed78a753404351daf3b5cca7`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin): SDK 2.4.0, the current split loader/effects.
-- [NVIDIA/DLSS at `374959484e79a640feaba44c93ac8cfb0a03f5b5`](https://github.com/NVIDIA/DLSS/tree/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel): SDK 310.9.1 fallbacks for SR/RR/FG. This official SDK tree contains no NR DLL.
+- [NVIDIA/DLSS at `374959484e79a640feaba44c93ac8cfb0a03f5b5`](https://github.com/NVIDIA/DLSS/tree/374959484e79a640feaba44c93ac8cfb0a03f5b5/lib/Windows_x86_64/rel): SDK 310.9.1 for SR/RR/FG, the earlier build a game can be given. This official SDK tree contains no NR DLL.
 - [Intel XeSS at `8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0`](https://github.com/intel/xess/tree/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/bin): SR, DX11 bridge, FG and XeLL.
-- [AMD FidelityFX at `60f4ea81909200d8542eca14dccb2628b763a9a3`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/60f4ea81909200d8542eca14dccb2628b763a9a3/Kits/FidelityFX/signedbin): SDK 2.3.0 split loader/effects, kept selectable.
+- [AMD FidelityFX at `60f4ea81909200d8542eca14dccb2628b763a9a3`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/60f4ea81909200d8542eca14dccb2628b763a9a3/Kits/FidelityFX/signedbin): SDK 2.3.0 split loader/effects, kept in the catalog as a verified fallback.
 - [AMD FidelityFX at `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/c6efa6bf7f2027b3ec94f28578bb5965eabb9e55/PrebuiltSignedDLL): legacy combined DX12/Vulkan binaries.
 
 The newer NVIDIA mirror records originate in the [RHI manifest snapshot at `b0570336431bfce265e0f6dc19156ea751e404f7`](https://raw.githubusercontent.com/RankFTW/RHI/b0570336431bfce265e0f6dc19156ea751e404f7/dlss_manifest.json). The manifest has no checksums. AIO resolves each exact URL against its GitHub release asset and requires that asset's SHA256 digest and size. The bundled snapshot additionally pins the independently extracted DLL digest and size:
@@ -45,6 +45,17 @@ In v2.0.1, refreshed NVIDIA mirror entries without a bundled extracted-DLL SHA25
 ## Live refresh
 
 The first runtime lookup of every run, and every **Check again**, asks the publishers: for NVIDIA/DLSS, GPUOpen FidelityFX-SDK and intel/xess the app reads the repository's head commit and file listing from the GitHub API. GitHub allows 60 anonymous API requests an hour and an installation needs some of them, so the lookup a run makes by itself accepts a head commit read within the last six hours, a commit's file listing is read once and kept, and a mirror build the catalog already holds with its checksum is not asked about again; **Check again** always asks for the head commits. Only when the head commit is new and a listed file's Git blob id is one the catalog does not already hold is that file downloaded, from its commit-addressed URL. A build learned this way stays in the cache: later runs hash it against the listed blob id and check its signature again instead of downloading it again. The bytes must match the blob id GitHub lists, be an x64 DLL, carry a valid Authenticode signature from the publisher (NVIDIA Corporation, Advanced Micro Devices, or Intel Corporation; the NVIDIA product name must also match the family), and expose a readable FileVersion, which becomes the build's version. The community RHI feed is still consulted for NVIDIA. A failed lookup, a mismatch or a missing signature retains the verified pins below; offline use is unaffected. The FSR 3.1 DLLs are no longer in the AMD repository's head and stay pinned.
+
+The command line names a publisher that did not answer (`publishers_unread` in the JSON of `--scan-all` and `--update-all`), and the **DLSS files** page says so in its header: the versions shown are then the ones this release knows, and a newer build may exist. `DLSS5_AIO_OFFLINE=1` turns every lookup off that was not started by installing or updating something.
+
+## Components of the neural rendering routes
+
+ReShade, OptiScaler, RenoDX, DLSS5-Feeder and the other components come from their authors' release pages when a route needs them, never from this repository. How each download is checked:
+
+- **GitHub release files** must match the SHA256 GitHub lists for the file, read from the API or, without API requests left, from the release's own page. The hash belongs to the exact address, so another release's file cannot stand in for it.
+- **Files taken at one fixed version** (the 7-Zip console unpacker, the pinned RenoDX builds, the RTX 40 multi frame generation unlock, the ASI loader, LumeniteFX, CheekyFoveatedDLSS) also have their SHA256 in the source, so an edited release is refused.
+- **Files without a published hash** (ReShade's own site, shader repositories, older releases) are limited by address, size, archive layout and the kind of file they must contain. The log says which downloads had no published hash to compare with.
+- Cached files are checked again before every use, and a redirect may only lead to another of the servers named in `app/core/sources.py`.
 
 ## Refresh and compatibility limits
 

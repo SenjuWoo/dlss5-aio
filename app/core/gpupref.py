@@ -26,7 +26,6 @@ Rules, because this is written outside the game folder:
 from __future__ import annotations
 
 import functools
-from pathlib import Path
 
 KEY = r"Software\Microsoft\DirectX\UserGpuPreferences"
 TOKEN = "GpuPreference"
@@ -113,7 +112,9 @@ def _dxgi_vendors() -> list[int] | None:
         # IID_IDXGIFactory1 {770aae78-f26f-4dba-a829-253c83d1b387}
         iid = GUID(0x770AAE78, 0xF26F, 0x4DBA,
                    (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
-        dxgi = ctypes.WinDLL("dxgi")
+        # by its full path: beside a game's own dxgi.dll the bare name is the game's
+        from . import systools
+        dxgi = ctypes.WinDLL(str(systools.system_folder() / "dxgi.dll"))
         factory = ctypes.c_void_p()
         if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0:
             return None
@@ -249,6 +250,16 @@ def apply(exes, before=(), checkpoint=None) -> tuple[list[dict], list[str]]:
     return records, theirs
 
 
+def _by_hand(exe) -> bool:
+    """The person set it on this app's own page since: that record holds what
+    was there before, and is what puts it back."""
+    from . import ledger, tweaks
+    try:
+        return "gpu" in ledger.held(tweaks.KIND, exe)
+    except OSError:
+        return False
+
+
 def restore(records) -> list[str]:
     """Take our preference back out. Returns the exes that were changed.
 
@@ -258,7 +269,7 @@ def restore(records) -> list[str]:
     token changed or gone: the person's now, left alone."""
     done: list[str] = []
     for rec in records or ():
-        if not isinstance(rec, dict) or not rec.get("exe"):
+        if not isinstance(rec, dict) or not rec.get("exe") or _by_hand(rec["exe"]):
             continue
         path = str(rec["exe"])
         now = backend.get(path)
