@@ -17,6 +17,7 @@ os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publis
 sys.path.insert(0, str(APP))
 
 from core import diagnose, verdicts  # noqa: E402
+from core.diagnose import evidence  # noqa: E402
 
 PRINTED_BY = [*sorted((APP / "core" / "diagnose").glob("*.py")), APP / "core" / "ui" / "ctl_game.py"]
 
@@ -89,6 +90,21 @@ class EveryVerdict(unittest.TestCase):
         text = "Nothing to read yet - start the game once, then ask again."
         self.assertIn(text, self.printed)
         self.assertEqual((verdicts.route_failed(text), verdicts.outcome(text)), (False, None))
+
+    def test_an_install_that_did_not_arrive_is_no_session(self):
+        rep = diagnose.Report()
+        errors = [f'File "core/net.py", line 9, in get\n{x}' for x in ("OSError: [Errno 28] No space left on device",
+                                                                        "ValueError: x")]
+        with patch.object(evidence, "_install_modules", lambda: {"net"}):
+            for error in errors:
+                self.assertTrue(evidence._crash_verdict(rep, error))
+                self.printed.setdefault(rep.verdict, "evidence.py")
+        found = [text for text in self.printed if text.startswith(verdicts.NO_INSTALL)]
+        self.assertEqual({s for s in verdicts.NO_INSTALL if any(x.startswith(s) for x in found)},
+                         set(verdicts.NO_INSTALL))
+        for text in (*found, *evidence._NET_VERDICTS.values()):
+            self.assertTrue(verdicts.stage(text)[0].startswith("1 "), text)
+            self.assertTrue(text.startswith(verdicts.NO_INSTALL), text)
 
     def test_what_stays_beside_every_route_is_not_the_route_s_fault(self):
         failed = self.of("The add-on's pipeline failed")

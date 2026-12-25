@@ -279,6 +279,9 @@ CHAIN = (
 # can rescue the game. Not the ones the person has to act on (switch it on,
 # remove the other hook), not the ones where we cannot tell, and not an
 # install that never finished - that is fixed by installing again.
+# There was no session to judge a route by
+NO_INSTALL = ("Nothing is installed in this folder", "No install record here", "The install never finished",
+              "The install crashed", "The install stopped", "The drive was full")
 ROUTE_FAILED = ("3 nothing of ours loaded", "4 the game refused the hook",
                 "5 loaded, the feed never got going", "8 the add-on crashed",
                 "9 the model refused")

@@ -3082,7 +3082,10 @@ class GameControl:
     def share_offer(self) -> bool:
         """'share result': never for an install with the neural pass off
         ("test without DLSS 5") - that session is not a result of the route -
-        nor for one that did not finish."""
+        nor without an install that finished."""
+        from .. import verdicts
+        if str(getattr(self._last_diag, "verdict", "")).startswith(verdicts.NO_INSTALL):
+            return False
         e = getattr(self, "entry", {}) or {}
         man = e.get("manifest")
         return not ((isinstance(man, dict) and (man.get("nr_off") or man.get("complete") is False))

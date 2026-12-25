@@ -676,7 +676,10 @@ class GamePageTests(unittest.TestCase):
                 a.share_result()
             self.assertEqual(ask.call_args_list[0].args[1], t("ask.did_it_show"))
             self.assertEqual((record.call_args.args[2], record.call_args.kwargs["said_by"]), ("failed", "person"))
-        # an install that did not finish was no session
+        # an install that did not finish, or was taken back, was no session
+        for start in verdicts.NO_INSTALL:
+            with patch.object(rep, "verdict", start + " - install again."):
+                self.assertFalse(a.share_offer(), start)
         a.entry["manifest"]["complete"] = False
         self.assertFalse(a.share_offer())
 

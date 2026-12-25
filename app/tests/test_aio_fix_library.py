@@ -531,13 +531,25 @@ class FoldersOfGames(Case):
         self.assertEqual(self.picked(d), [("Bayonetta", "Bayonetta/Content"), ("Black Ice", "Black Ice/Content")])
 
     def test_a_tool_beside_the_games_does_not_stand_for_them(self):
-        for beside in (("7z2409-x64.exe", "System/"), ("tool.exe", "tool.dll"), ("x86/helper.exe",),
+        for beside in (("7z2409-x64.exe", "System/"), ("x86/helper.exe",),
                        ("Tools/LevelEditor.exe", "Mods/ModManager.exe")):
             with self.subTest(beside=beside):
                 self.assertEqual(self.picked(self.folder("Alpha/Alpha.exe", "Beta/Beta.exe", *beside)),
                                  [("Alpha", "Alpha"), ("Beta", "Beta")])
 
+    def test_a_game_with_several_programs_beside_it_is_not_lost(self):
+        """Nothing tells its editor from another game, so all are listed."""
+        for ice in (("Ice.exe", "ice.dll"), ("bin/x64/Ice.exe",)):
+            with self.subTest(ice=ice):
+                d = self.folder(*ice, "ModManager/ModManager.exe", "WorldBuilder/WorldBuilder.exe")
+                got = games.picked(d)
+                self.assertEqual([(g.folder, g.exe) for g in got[:1]], [(d, d / ice[0])])
+                self.assertEqual({g.name for g in got[1:]}, {"ModManager", "WorldBuilder"})
+
     def test_a_store_s_own_program_is_not_a_game(self):
+        self.assertEqual(self.picked(self.folder(
+            "Battle.net.exe", "x.dll", "Battle.net.15123/Battle.net.exe", "Diablo IV/Diablo IV.exe",
+            name="Battle.net")), [("Diablo IV", "Diablo IV")])
         self.assertEqual(self.picked(self.folder(
             "Riot Client/RiotClientServices.exe", "VALORANT/live/VALORANT.exe", name="Riot Games")),
             [("VALORANT", "VALORANT")])

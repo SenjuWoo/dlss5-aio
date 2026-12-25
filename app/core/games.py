@@ -1499,6 +1499,9 @@ _NOT_A_GAME = frozenset((*STORE_FOLDERS, *GENERIC_DIRS, *pe._PRUNE_DIRS, *XBOX_N
                          "tools", "tool", "mods", "mod", "modding", "editor", "server", "plugins", "benchmark"))
 
 
+_STORES = (*STORE_FOLDERS, "ubisoft game launcher")
+
+
 def is_shelf(folder: Path) -> bool:
     """A folder games are kept in, by its name. "Game" is not one: that is
     what a game calls its own ("ELDEN RING/Game")."""
@@ -1518,7 +1521,8 @@ def _kept_games(shelf: Path, depth: int = 0) -> list[Game]:
     if any(p.name.lower() == "engine" and pe.find_game_exes(p) for p in below):
         return []                       # an Unreal game's own folder
     shelves = [p for p in below if is_shelf(p)] if depth < 2 else []
-    own = [p for p in below if p not in shelves and p.name.lower() not in _NOT_A_GAME]
+    own = [p for p in below if p not in shelves and p.name.lower() not in _NOT_A_GAME
+           and not p.name.lower().startswith("battle.net")]
     if shelf.name.lower() == "xboxgames":
         own = [p / "Content" if _isdir(p / "Content") else p for p in own]
     from concurrent.futures import ThreadPoolExecutor
@@ -1530,12 +1534,18 @@ def _kept_games(shelf: Path, depth: int = 0) -> list[Game]:
         if p.name.lower() not in STORE_FOLDERS:
             found += _kept_games(p, depth + 1)
     # A program with its libraries beside it, or in a folder such as "bin", is
-    # a game with one of its parts below - unless several games are.
-    if len(found) < 2 and (
+    # a game - in a store's folder it is the store. One more program below is a
+    # part of that game; with several, it is listed beside them.
+    parts = {p for p in below if p.name.lower() in GENERIC_DIRS}
+    if shelf.name.lower() not in _STORES and (
             any(p.suffix.lower() == ".dll" for p in inside)
             and any(p.suffix.lower() == ".exe" and pe.looks_like_game(p) for p in inside)
-            or any(p.name.lower() in GENERIC_DIRS and pe.find_game_exes(p) for p in below)):
-        return []
+            or any(pe.find_game_exes(p) for p in parts)):
+        if len(found) < 2:
+            return []
+        whole = manual(shelf)
+        if whole.exe and not any(p in whole.exe.parents for p in below if p not in parts):
+            found.insert(0, whole)
     if not found:
         found = [g for p in shelves if p.name.lower() in STORE_FOLDERS for g in _kept_games(p, depth + 1)]
     return same_exe_once(found)
@@ -1548,7 +1558,7 @@ def picked(path: Path) -> list[Game]:
     path = Path(path)
     found = _kept_games(path) if is_shelf(path) else []
     # a store's folder without a game holds the store's own programs
-    if found or path.name.lower() in (*STORE_FOLDERS, "ubisoft game launcher"):
+    if found or path.name.lower() in _STORES:
         return found
     return [manual(path)]
 
