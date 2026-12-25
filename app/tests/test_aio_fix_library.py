@@ -306,6 +306,54 @@ class Xbox(Case):
 
 
 class Riot(Case):
+    def scan(self, scan, lists: dict):
+        """`scan` over these uninstall lists: {key path of the list: {key: values}}."""
+        class Key(dict):
+            def __exit__(self, *_exc):
+                return False
+
+            def __enter__(self):
+                return self
+
+        def open_key(parent, name):
+            if isinstance(parent, str):
+                if f"{parent}/{name}" not in lists:
+                    raise OSError("no such key")
+                return Key(lists[f"{parent}/{name}"])
+            return Key(parent[name])
+
+        def enum_key(key, i):
+            if i >= len(key):
+                raise OSError("no more")
+            return list(key)[i]
+
+        def query(key, name):
+            if name not in key:
+                raise OSError("no such value")
+            return key[name], 1
+        fake = types.SimpleNamespace(HKEY_LOCAL_MACHINE="machine", HKEY_CURRENT_USER="user", OpenKey=open_key,
+                                     EnumKey=enum_key, QueryValueEx=query)
+        with patch.dict(sys.modules, winreg=fake):
+            return [(g.name, g.folder, g.source) for g in scan()]
+
+    def test_battle_net_games_by_the_command_that_uninstalls_them(self):
+        """Their keys carry no more than the name, in the list of 32-bit programs."""
+        folder = {}
+        for name in ("Sanctuary", "Azeroth", "Battle.net", "Tool"):
+            folder[name] = self.root / name
+            folder[name].mkdir()
+
+        def entry(name, uid, by=r"C:\ProgramData\Battle.net\Agent\Blizzard Uninstaller.exe"):
+            return {"DisplayName": name, "InstallLocation": str(folder[name]),
+                    "UninstallString": f'"{by}" --lang=enUS --uid={uid} --displayname="{name}"'}
+        path = r"Microsoft\Windows\CurrentVersion\Uninstall"
+        got = self.scan(games.scan_battlenet, {
+            rf"machine/SOFTWARE\{path}": {"Tool": entry("Tool", "x", r"C:\Tools\not-battle.net.example\un.exe")},
+            rf"machine/SOFTWARE\WOW6432Node\{path}": {
+                "Sanctuary": entry("Sanctuary", "fenris"), "Battle.net": entry("Battle.net", "battle.net"),
+                "Azeroth": entry("Azeroth", "wow_enus"), "No command": {"InstallLocation": str(folder["Tool"])}}})
+        self.assertEqual(got, [("Sanctuary", folder["Sanctuary"], "Battle.net"), ("Azeroth", folder["Azeroth"], "Battle.net")])
+
     def test_games_out_of_the_uninstall_list_without_the_client(self):
         arena, live = self.root / "Arena", self.root / "Tactics" / "Live"
         for d in (arena, live, self.root / "Client"):
@@ -316,35 +364,11 @@ class Riot(Case):
             "Riot Game gone.live": ("Gone", self.root / "gone"), "Another Program": ("Another", arena),
             "Riot Game empty.live": ("Empty", ""), "Riot Vanguard": ("Riot Vanguard", self.root / "Client")}
 
-        class Key:
-            def __init__(self, names, values):
-                self.names, self.values = names, values
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_exc):
-                return False
-
-        def open_key(parent, name):
-            if parent == "user":
-                return Key(list(entries), {})
-            if parent == "machine":
-                raise OSError("no such key")
-            title, folder = entries[name]
-            return Key([], {"DisplayName": title, "InstallLocation": str(folder).replace("\\", "/")})
-
-        def enum_key(key, i):
-            if i >= len(key.names):
-                raise OSError("no more")
-            return key.names[i]
-        fake = types.SimpleNamespace(HKEY_LOCAL_MACHINE="machine", HKEY_CURRENT_USER="user", OpenKey=open_key,
-                                     EnumKey=enum_key, QueryValueEx=lambda key, name: (key.values[name], 1))
-        with patch.dict(sys.modules, winreg=fake):
-            got = games.scan_riot()
+        got = self.scan(games.scan_riot, {r"user/SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall": {
+            key: {"DisplayName": title, "InstallLocation": str(folder).replace("\\", "/")}
+            for key, (title, folder) in entries.items()}})
         # Tactics' folder is only called Live
-        self.assertEqual([(g.name, g.folder, g.source) for g in got],
-                         [("Arena", arena, "Riot"), ("Tactics", live, "Riot")])
+        self.assertEqual(got, [("Arena", arena, "Riot"), ("Tactics", live, "Riot")])
 
     def test_it_is_one_of_the_stores(self):
         listed = games.Game("Arena", self.root, source="Riot")

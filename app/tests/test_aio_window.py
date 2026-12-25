@@ -372,6 +372,9 @@ class WindowTests(unittest.TestCase):
             self.shell.show("dlss")
             self.pump(0.1)
             said = self.texts()
+            self.c.yview_moveto(1.0)            # only the rows near the view are drawn
+            self.shell.page.scrolled()
+            said += self.texts()
         for words in ("online game (co-op)", "online game", "easy anti-cheat"):
             self.assertIn(words, said)
         self.assertTrue(any("supplied by a mod" in w for w in said), said)

@@ -77,6 +77,7 @@ def main() -> int:
     ap.add_argument("--floor", type=float, default=0.0, help="with --coverage: fail below this percentage")
     ap.add_argument("-j", type=int, default=max(1, min(4, (os.cpu_count() or 2) // 2)), help="test files at a time")
     a = ap.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # a failure may quote any character
     files = test_files(a.words)
     if a.list:
         print("\n".join(p.name for p in files))

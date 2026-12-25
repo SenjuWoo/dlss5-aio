@@ -299,6 +299,7 @@ def _ui_ctl(game=None, support=None):
             self.said: list = []
             self.shell = _Shell()
             self.root = _Root()
+            self.vr_page = type("Vr", (), {"games_changed": staticmethod(lambda: None)})()
             self._crash_shown = False
             self.crash_offered = False
             self._library_init()

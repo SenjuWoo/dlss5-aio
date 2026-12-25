@@ -35,6 +35,7 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 **Better detection**
 - The right program is found for Black Desert, Silver Palace, Skyrim, Garry's Mod, Noita, Koikatsu, Fortnite, tModLoader and others that ship a launcher, editor or patcher beside the game.
 - Unity 6, SDL2, Electron and Game Pass games no longer get the wrong graphics API, and Game Pass games list their DLLs.
+- Battle.net games are found through the launcher's own entries in Windows, wherever they are installed.
 - A game with an online mode says so before a DLL is changed, and **update all** leaves out games that are only played online.
 - DLSS files that a mod brought are shown and left alone.
 

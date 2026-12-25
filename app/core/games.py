@@ -642,17 +642,18 @@ def scan_ubisoft() -> list[Game]:
 
 
 def _uninstall_entries(wanted) -> list[tuple[str, Path]]:
-    """(name, folder) of the programs in Windows' uninstall list whose key,
-    in lower case, `wanted` accepts."""
+    """(name, folder) of the programs in Windows' uninstall lists, of 64-bit
+    and of 32-bit programs, whose key and command `wanted` accepts."""
     out: list[tuple[str, Path]] = []
     try:
         import winreg
     except ImportError:
         return out
-    key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
-    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+    key = r"Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive, view in ((winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\"), (winreg.HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\"),
+                       (winreg.HKEY_CURRENT_USER, "SOFTWARE\\")):
         try:
-            with winreg.OpenKey(hive, key) as root:
+            with winreg.OpenKey(hive, view + key) as root:
                 i = 0
                 while True:
                     try:
@@ -660,10 +661,14 @@ def _uninstall_entries(wanted) -> list[tuple[str, Path]]:
                     except OSError:
                         break
                     i += 1
-                    if not wanted(sub.lower()):
-                        continue
                     try:
                         with winreg.OpenKey(root, sub) as k:
+                            try:
+                                command = str(winreg.QueryValueEx(k, "UninstallString")[0])
+                            except OSError:
+                                command = ""
+                            if not wanted(sub, command):
+                                continue
                             loc = Path(winreg.QueryValueEx(k, "InstallLocation")[0])
                             nm = winreg.QueryValueEx(k, "DisplayName")[0]
                             if loc.is_absolute() and loc.is_dir():      # some entries leave it empty
@@ -676,9 +681,13 @@ def _uninstall_entries(wanted) -> list[tuple[str, Path]]:
 
 
 def scan_battlenet() -> list[Game]:
-    """Battle.net titles, from their uninstall entries."""
-    return [Game(name=nm, folder=loc, source="Battle.net")
-            for nm, loc in _uninstall_entries(lambda sub: "battle.net" in sub)]
+    """Battle.net titles, from their uninstall entries. The keys carry only
+    the game's name; the command is the launcher's own, with the game's id:
+    ...\\Battle.net\\Agent\\Blizzard Uninstaller.exe" --lang=enUS --uid=fenris"""
+    def title(_key, command):
+        uid = re.search(r"(?i)\\battle\.net\\.*\s--uid=(\S+)", command)
+        return uid is not None and uid[1].lower() not in ("battle.net", "bna", "agent")
+    return [Game(name=nm, folder=loc, source="Battle.net") for nm, loc in _uninstall_entries(title)]
 
 
 def scan_riot() -> list[Game]:
@@ -686,7 +695,7 @@ def scan_riot() -> list[Game]:
     league_of_legends.live". Its client has one of the same kind."""
     return [Game(name=nm, folder=loc, source="Riot")
             for nm, loc in _uninstall_entries(
-                lambda sub: sub.startswith("riot game ") and "riot_client" not in sub)]
+                lambda key, _command: key.lower().startswith("riot game ") and "riot_client" not in key.lower())]
 
 
 # Folders the Xbox app keeps beside the games. GameSave holds cloud saves in
