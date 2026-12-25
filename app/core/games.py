@@ -866,12 +866,48 @@ GENERIC_DIRS = {"bin", "bin64", "binaries", "win64", "win32", "x64", "x86",
                 "bin32", "x86_64", "bin_x64", "bin_x86"}
 
 
+# Where people and stores keep games. The name of such a folder says nothing
+# about a game below it.
+GAME_FOLDERS = ("Games", "Game", "Oyunlar", "Juegos", "Spiele", "Jeux", "Giochi",
+                "My Games", "PC Games", "Installed Games")
+STORE_FOLDERS = ("steamlibrary", "steamapps", "epic games", "gog galaxy", "gog games", "ea games",
+                 "ubisoft", "xboxgames", "amazon games", "battle.net", "common",
+                 "riot games", "rockstar games")
+_SHELVES = {n.lower() for n in GAME_FOLDERS} | set(STORE_FOLDERS)
+# ...and Unreal's own folder, beside the one named after the game
+_NAMELESS = _SHELVES | GENERIC_DIRS | {"engine"}
+_BUILD_NAME = re.compile(r"(-win(64|32|gdk))?-shipping$", re.I)
+
+
 def display_name(folder: Path) -> str:
     """The nearest folder name up the path that is not a generic one."""
     for p in (folder, *folder.parents):
         if p.name and p.name.lower() not in GENERIC_DIRS:
             return p.name
     return folder.name
+
+
+def title_of(folder: Path, exe: Path | None) -> str:
+    """The title of a game no store names: its folder's. A folder that only
+    says games are kept in it (or a whole drive, which has no name) leaves it
+    to the game's own folder around it (ELDEN RING/Game), to the first one
+    below it on the way to the program, then to the program: a shared result
+    arrived titled "games" (dlss5-aio#5)."""
+    top = next((p for p in (folder, *folder.parents) if p.name and p.name.lower() not in GENERIC_DIRS), folder)
+    if exe is None or top.name and top.name.lower() not in _SHELVES:
+        return top.name or str(folder)
+    around = top.parent
+    if around.name and around.name.lower() not in _NAMELESS and around.parent.name.lower() in _SHELVES:
+        return around.name
+    try:
+        below = exe.parent.relative_to(folder).parts
+    except ValueError:
+        below = ()
+    for part in below:
+        if part.lower() not in _NAMELESS:
+            return part
+    stem = _BUILD_NAME.sub("", exe.stem)
+    return top.name if top.name and stem.lower() in _NAMELESS else stem
 
 
 def scan_folders() -> list[Game]:
@@ -882,13 +918,11 @@ def scan_folders() -> list[Game]:
     drive actually has such a folder - so this stays cheap.
     """
     out: list[Game] = []
-    names = ("Games", "Game", "Oyunlar", "Juegos", "Spiele", "Jeux", "Giochi",
-             "My Games", "PC Games", "Installed Games")
     for drive in emulators.drive_letters("CDEFGHIJ"):
         base = Path(f"{drive}:/")
         if not _isdir(base) or is_removable(base):
             continue
-        for n in names:
+        for n in GAME_FOLDERS:
             d = base / n
             try:
                 if not d.is_dir():
@@ -1097,9 +1131,17 @@ def emu_api(g: Game, api: str, why: str) -> tuple[str, str]:
     return api, why
 
 
+# Programs whose files name another renderer than the one they draw with.
+# bg3.exe was read as DirectX 12 in every shared result of it, and its log
+# said Vulkan; the same folder holds bg3_dx11.exe for the other one.
+KNOWN_API = {"bg3.exe": ("Vulkan", "Baldur's Gate 3 draws with Vulkan in this program")}
+
+
 def detected_api(g: Game) -> tuple[str, str]:
     """(api, why) when nobody set it by hand: what Steam's default start asks
     for by its arguments (Severed Steel: -d3d12), else what the files say."""
+    if g.exe.name.lower() in KNOWN_API:
+        return KNOWN_API[g.exe.name.lower()]
     app = steam_app(g)
     if app:
         # a program picked by hand counts only when Steam starts that very one
@@ -1194,6 +1236,9 @@ def enrich(g: Game, chosen: bool = False) -> Game:
                 g.emu = prof
                 if g.source == "Manual":
                     g.name = f"{prof.name} ({prof.system})"
+        if g.emu is None and g.source in ("Manual", "Folder") and g.name in (
+                g.folder.name, display_name(g.folder), str(g.folder)):
+            g.name = title_of(g.folder, g.exe)
         if not forced:
             g.api, g.api_why = emu_api(g, g.api, g.api_why)
             # a renderer in its files outweighs the toolkit it opens its windows with
@@ -1343,11 +1388,8 @@ def list_games(progress=None, emulators: bool = True) -> list[Game]:
     games = list(uniq.values())
     # A Games folder often holds the launcher libraries themselves
     # (D:\Games\SteamLibrary), which are not games.
-    junk = ("steamlibrary", "steamapps", "epic games", "gog galaxy", "ea games",
-            "ubisoft", "xboxgames", "amazon games", "battle.net", "common",
-            "riot games", "rockstar games")
     return [g for g in games
-            if not (g.source == "Folder" and g.folder.name.lower() in junk)
+            if not (g.source == "Folder" and g.folder.name.lower() in STORE_FOLDERS)
             and not is_non_game(g)]
 
 
@@ -1442,6 +1484,29 @@ def same_exe_once(games: list) -> list:
         at[key] = len(out)
         out.append(g)
     return out
+
+
+def picked(path: Path) -> list[Game]:
+    """What is in the folder the person chose: the game - or every game, when
+    it is a folder games are kept in. Read as one game, the first program
+    found anywhere below it stood for all of them."""
+    path = Path(path)
+    if path.name.lower() in _SHELVES - {"game"}:
+        try:
+            inside = sorted(path.iterdir(), key=lambda p: p.name.lower())
+            below = [p for p in inside if p.name[:1] not in ".$" and _isdir(p)]
+            whole = (any(p.name.lower() in GENERIC_DIRS | {"engine"} for p in below)
+                     or any(p.suffix.lower() == ".exe" and pe.looks_like_game(p) for p in inside))
+        except OSError:
+            below, whole = [], True
+        if not whole and len(below) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with foldertree.shared(), ThreadPoolExecutor(workers([Game(name="", folder=path)])) as pool:
+                found = list(pool.map(manual, [p for p in below if p.name.lower() not in STORE_FOLDERS]))
+            found = same_exe_once([g for g in found if g.exe and not is_non_game(g)])
+            if len(found) > 1:
+                return found
+    return [manual(path)]
 
 
 def manual(path: Path) -> Game:

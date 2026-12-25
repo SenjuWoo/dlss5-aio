@@ -18,7 +18,7 @@ from unittest.mock import patch
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core import emulators, foldertree, games, installer, library, log, pe, prefs, steaminfo, watch  # noqa: E402
+from core import dlss, emulators, foldertree, games, installer, library, log, pe, prefs, steaminfo, watch  # noqa: E402
 
 
 def program(path: Path, size: int = 200) -> Path:
@@ -432,6 +432,85 @@ class StartersAndPicks(Case):
         library.save([g], {}, "1", 0)
         again = games.enrich(self.reload()[0][0])           # as after a restart, when the folder changed
         self.assertEqual((again.exe, again.exe_from), (stub, "hand"))
+
+
+class FoldersOfGames(Case):
+    """A folder that only says games are kept in it is neither a title nor a
+    game: "games" was shared as the name of The Black Ice (dlss5-aio#5)."""
+    SHIP = "Ice-Win64-Shipping.exe"
+
+    def test_the_title_comes_from_the_game_not_from_the_folder_it_is_kept_in(self):
+        for i, (folder, exe, title) in enumerate((
+                ("games", f"TheBlackIce/Binaries/Win64/{self.SHIP}", "TheBlackIce"),
+                ("Games", f"Binaries/Win64/{self.SHIP}", "Ice"),
+                ("Game", self.SHIP, "Ice"),
+                ("Juegos/Bayonetta", "Bayonetta.exe", "Bayonetta"),
+                ("Game", "Game.exe", "Game"),
+                ("Black Ice", "Game/Ice.exe", "Black Ice"),
+                ("steamapps/common/ELDEN RING/Game", "eldenring.exe", "ELDEN RING"),
+                ("Games/ELDEN RING/Game", "eldenring.exe", "ELDEN RING"))):
+            with self.subTest(folder=folder, exe=exe):
+                d = self.root / str(i) / folder
+                program(d / exe, 4000)
+                self.assertEqual(games.manual(d).name, title)
+                g = games.Game(name=d.name, folder=d, source="Folder")
+                self.assertEqual(games.enrich(g).name, title)
+
+    def test_a_title_a_store_gave_stays(self):
+        exe = program(self.root / "Games" / "Ice.exe", 4000)
+        g = games.enrich(games.Game(name="The Black Ice", folder=exe.parent, source="Steam"))
+        self.assertEqual((g.exe, g.name), (exe, "The Black Ice"))
+
+    def test_a_whole_drive_has_no_name_of_its_own(self):
+        top = Path(self.root.anchor)
+        self.assertEqual(games.title_of(top, top / "Ice" / "Binaries" / "Win64" / self.SHIP), "Ice")
+        self.assertEqual(games.title_of(top, top / self.SHIP), "Ice")
+        self.assertEqual(games.title_of(top, None), str(top))
+
+    def test_every_game_in_a_folder_of_games_is_added(self):
+        d = self.root / "Games"
+        ice, bay = program(d / "Black Ice" / "Ice.exe", 4000), program(d / "Bayonetta" / "Bayonetta.exe", 4000)
+        (d / "Saves").mkdir()
+        program(d / "SteamLibrary" / "steamapps" / "common" / "Third" / "Third.exe", 4000)
+        self.assertEqual({(g.name, g.exe) for g in games.picked(d)}, {("Black Ice", ice), ("Bayonetta", bay)})
+        # with one game in it, that one is meant
+        one = self.root / "one" / "Games"
+        exe = program(one / "Black Ice" / "Ice.exe", 4000)
+        (one / "Saves").mkdir()
+        self.assertEqual([(g.name, g.exe) for g in games.picked(one)], [("Black Ice", exe)])
+
+    def test_a_game_with_such_a_name_stays_one_game(self):
+        for i, (folder, files) in enumerate((
+                ("Games", ("Ice.exe", "Tools/Tool.exe", "Server/Server.exe")),
+                ("Games", ("Engine/Binaries/Win64/Prereq.exe", f"Ice/Binaries/Win64/{self.SHIP}", "Other/a.exe")),
+                ("Collection", ("One/One.exe", "Two/Two.exe")))):
+            with self.subTest(folder=folder, files=files):
+                d = self.root / str(i) / folder
+                for x in files:
+                    program(d / x, 4000)
+                self.assertEqual(len(games.picked(d)), 1)
+        self.assertEqual(len(games.picked(self.root / "0" / "Games" / "Ice.exe")), 1)
+        self.assertEqual([g.exe for g in games.picked(self.root / "gone" / "Games")], [None])
+
+
+class KnownPrograms(Case):
+    def test_baldur_s_gate_3_is_read_by_its_program(self):
+        """bg3.exe carries Direct3D 12 names and draws with Vulkan."""
+        for name, api in (("bg3.exe", "Vulkan"), ("bg3_dx11.exe", "DX11")):
+            exe = program(self.root / name[:-4] / name, 4000)
+            exe.write_bytes(exe.read_bytes() + (b"d3d12.dll\0D3D12Core\0" if api == "Vulkan" else b"d3d11.dll\0"))
+            self.assertEqual(games.manual(exe).api, api)
+            line, = dlss.quirks(exe, api)
+            self.assertIn("pick the one you play", line)
+        # set by hand, the person's word stands
+        games.set_api_override(exe.parent.parent / "bg3", "DX11")
+        self.assertEqual(games.manual(self.root / "bg3" / "bg3.exe").api, "DX11")
+
+    def test_elden_ring_says_what_its_anti_cheat_means(self):
+        for name, app in (("eldenring.exe", "1245620"), ("nightreign.exe", "2622380")):
+            line, = dlss.quirks(Path(name), "DX12")
+            for word in ("Easy Anti-Cheat", "offline", name, app, "no DLSS"):
+                self.assertIn(word, line)
 
 
 class DesktopPrograms(Case):

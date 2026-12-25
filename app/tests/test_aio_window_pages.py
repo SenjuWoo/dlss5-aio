@@ -6,6 +6,7 @@ import ast
 import re
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -573,6 +574,33 @@ class Pages(unittest.TestCase):
             with patch("tkinter.filedialog.askdirectory", return_value="") as ask:
                 a.pick_folder()
             self.assertEqual(ask.call_args.kwargs["title"], t("add.pick_title"))
+
+    def test_a_folder_of_games_lists_them_all(self):
+        a, before = self.app, list(self.app.all_games)
+        self.addCleanup(lambda: (a.all_games.__setitem__(slice(None), before), prefs.set_("hidden_games", []),
+                                 setattr(a, "_hidden_cache", None), a.refresh("library")))
+        new = [replace(before[0], name=x, folder=Path(f"C:/Games/{x}"), exe=Path(f"C:/Games/{x}/{x}.exe"),
+                       source="Manual") for x in ("Black Ice", "Bayonetta")]
+        a.set_hidden(before[1], True)
+        with patch.object(ctl_library, "remember_manual") as remember, patch.object(a, "remember_library"), \
+                patch.object(a, "_read_rows") as read:
+            a._on_picked(("C:/Games", [*new, replace(before[1]), before[2]]))
+            self.pump(0.05)
+            self.assertEqual([c.args[0] for c in remember.call_args_list], [g.folder for g in new])
+            self.assertEqual(read.call_args_list[0].args[0], new)
+            self.assertEqual(a.all_games, new + before)
+            self.assertNotIn(str(before[1].folder), a.hidden())
+            self.assertEqual(self.shell.page.name, "library")
+            for code in i18n.LANGS:
+                a.set_language(code)
+                self.assertEqual(self.shell.status_text, tn("status.added_n", 2))
+            # every one of them is there already
+            a._on_picked(("C:/Games", [replace(g) for g in new]))
+            self.assertEqual(a.all_games, new + before)
+            with patch.object(self.shell, "error") as error:
+                a._on_picked(("C:/Games", [replace(new[0], exe=None)]))
+                a._on_picked(("C:/Games", None))
+            self.assertEqual(error.call_count, 2)
 
     def test_the_history_and_my_pc_are_in_the_window_s_language(self):
         a = self.app

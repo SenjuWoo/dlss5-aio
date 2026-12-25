@@ -6895,11 +6895,10 @@ _ui_cleanup()
 # the dropdown moved to feeder between 'did it work?' and 'share the result'
 _moved60 = _share60("optiscaler", _opti_m60, answer=True, shown="feeder")
 _kept60 = _share60("optiscaler", _opti_m60, answer=True)
-check("the record is built from the same route the measurement is checked "
-      "against",
-      _moved60[2] and _moved60[2][0].get("measured") == {}
-      and _kept60[2] and _kept60[2][0].get("measured", {}).get("res") == 70,
-      ([r.get("measured") for r in _moved60[2]], [r.get("measured") for r in _kept60[2]]))
+check("a shared result is about the route that was played, whatever the dropdown shows by then (dlss5-aio#6)",
+      all("on the `optiscaler` route" in urllib.parse.unquote(x[1][0])
+          and x[2][0].get("measured", {}).get("res") == 70 for x in (_moved60, _kept60)),
+      [(x[1], [r.get("measured") for r in x[2]]) for x in (_moved60, _kept60)])
 
 with _ui_isolated(), _ui_threads(run=False):
     _tt60, _ = _tuned60("feeder", target=0, history=lambda d: [{"resolution": 100, "fps": 47.0},
@@ -17090,7 +17089,8 @@ check("#441: a folder added by hand is remembered once and comes back on a full 
       (_n2g, [g.folder for g in _m2g]))
 check("...the full scan's worker puts them back, off the Tk thread",
       "gs = with_manual(games.scan_all(" in src_of(_cl2g.LibraryControl)
-      and "remember_manual(g.folder)" in src_of(_cl2g.LibraryControl._on_picked))
+      and "remember_manual(g.folder)" in src_of(_cl2g.LibraryControl._add_games)
+      and "self._add_games([g])" in src_of(_cl2g.LibraryControl._on_picked))
 shutil.rmtree(_d2g, ignore_errors=True)
 from core import verdicts as _vd2g  # noqa: E402
 from core.diagnose import helper as _hp2g, model as _md2g  # noqa: E402

@@ -43,6 +43,7 @@ CHAIN = (
         # answer this project does not give.
         "OptiScaler is not in the game folder",
         "The release installed here was not an OptiScaler build",
+        "The uninstall left files behind",
     )),
     ("2 a file went missing after it", "the person's antivirus", (
         "GITC-Uplift found no nvngx_dlssnr.dll",
@@ -55,6 +56,10 @@ CHAIN = (
         "The motion-vector shaders were removed",
         "Shaders the feed needs were removed",
         "OptiScaler.ini is missing",
+        "Vulkan layer was being discarded as a duplicate name",
+        "Vulkan layer is being discarded as a duplicate name",
+        "The add-on loaded but is missing a runtime file",
+        "loader ran but its host is missing",
     )),
     ("3 nothing of ours loaded", "us", (
         "Not started since the install",
@@ -90,6 +95,8 @@ CHAIN = (
         "looked like a starter (no graphics DLL loaded)",
         # 2.0.8, #577: the OptiScaler route's proxy was never loaded
         "was not loaded in it - try another 'loads as' name",
+        "Nothing to read yet - start the game once",
+        " never loaded - see below",
     )),
     ("4 the game refused the hook", "upstream", (
         "The game refused OptiScaler's swapchain",
@@ -119,6 +126,12 @@ CHAIN = (
         "The add-on runs but never produces a frame",
         # 2.1.1: GITC-Uplift's [Uplift] Enabled=1 and no "NR ran" line
         "Switched on, but no frame got NR in this session",
+        "The add-on's pipeline failed - see the stage it names",
+        "DLSS never started.",
+        "CheekyFoveatedDLSS's host never started",
+        "The game is on Vulkan; the optiscaler route needs",
+        "neural rendering is silently doing nothing - old d3dcompiler_47.dll",
+        "The neural pass cannot compile - old d3dcompiler_47.dll",
     )),
     ("6 set up, not switched on", "the person", (
         "Set up correctly, but not switched on yet",
@@ -139,6 +152,11 @@ CHAIN = (
         # 3.0: the feeder's game and helper devices on two GPUs - a Windows
         # graphics setting of the person's (gpu.adapter_split, feeder #100)
         "The feeder's devices are on two GPUs",
+        "Neural rendering never ran - the game's own upscaler has to be on",
+        "Set up, no frame through yet",
+        "Loaded, but switched off in the",
+        "VR headset mode is on - the picture on the monitor",
+        "CheekyFoveatedDLSS started - turn DLSS on in the game",
     )),
     ("7 loaded, and we cannot see", "us", (
         # 2.0.8: the watcher saw OptiScaler's proxy loaded and no log came
@@ -165,6 +183,15 @@ CHAIN = (
         # the level above it - a silent log is not a failed pass. Two of the
         # four "failed" remix records (#268 #281) were this, shared as failed.
         "Inconclusive - the Remix log shows no neural frame",
+        "Inconclusive - open Alt+X",
+        "but its own log has nothing yet - play once",
+        "and nothing here has written a log - the process is protected",
+        "and wrote no log - it is a protected process",
+        "is running - close it and install again",
+        "Started since the install - the in-game probe saw",
+        "OptiScaler's log is off",
+        "DLSSNR-AMD wrote a log this tool cannot read",
+        "DLSSNR-AMD loaded - play past the menus",
         # The report's own correction when the person said the game closed
         # itself or never started (diagnose.answered, #412): the logs could
         # not see why, and what to take out first is the answer.
@@ -205,6 +232,9 @@ CHAIN = (
         "Neural rendering ran; a Present failed later",
         # #420, #20: Streamline's crash handler wrote a dump on this route
         "The game crashed with OptiScaler loaded",
+        "then the add-on stopped at a device re-creation",
+        "The swapped Remix runtime is the first suspect",
+        "DLSSNR-AMD crashed the game",
     )),
     ("9 the model refused", "upstream", (
         "OptiScaler loaded, but the model refused or failed",
@@ -213,10 +243,16 @@ CHAIN = (
         # 2.0.8: NGX's own result, from feeder 1.18.0-beta
         "DLSS could not start inside this game's process",
         "NGX refused to create DLSS",
+        "DLSSNR-AMD loaded and said why it would not run",
+        "attached but its DLSS feature failed",
+        "attached and a DLSS frame failed",
+        "The game's DLSS failed to start under CheekyFoveatedDLSS",
     )),
     ("10 the driver's runtime", "NVIDIA", (
         "Driver 616.64+ faults",
         "The driver has no DLSS 5 entry point",
+        "The add-on found no DLSS 5 entry point to hook",
+        "No NGX core in the driver",
         "Every DLSS evaluate faults",
         # 2.1.1: feeder 2.0.0's add-on and host refuse each other across releases
         "The feeder's add-on and its helper are from different releases",
@@ -233,6 +269,9 @@ CHAIN = (
         "ReShade loaded as the game's d3d9.dll in front of DXVK",
         # 2.0.8: the feeder's helper-mode add-on beside the in-process one
         "Two feeder add-ons in one folder",
+        "This game has DLSS 5 built in and a mod is installed on top",
+        "own NR is on beside ours",
+        "Two CheekyFoveatedDLSS integrations",
     )),
 )
 
@@ -274,6 +313,8 @@ NOT_A_ROUTE = (
     # #787: ReShade ran and wrote nothing - the next route writes into the
     # same folder (gate 2.0.9 round 3)
     "and wrote no log here - most likely it cannot write",
+    # An old file of the game's own: taking it out is the fix on every route
+    "old d3dcompiler_47.dll in the game folder",
 )
 
 _SECOND_HOOK = "another dlss hook was loaded beside ours"
@@ -353,6 +394,13 @@ def why_next(verdict: str, route: str) -> str:
 # and its reporter wrote "it appeared to work in game".
 UNSEEN = ("6 set up, not switched on", "7 loaded, and we cannot see",
           "11 a second DLSS hook beside ours")
+# Verdicts that are no answer in themselves. OptiScaler on a Vulkan game was
+# shared as working (DLSS5-Autopilot#672); frames had been drawn before a
+# device re-creation or one failed frame; an uninstall is no session.
+_ASK = ("The game is on Vulkan; the optiscaler route needs",
+        "then the add-on stopped at a device re-creation",
+        "attached and a DLSS frame failed",
+        "The uninstall left files behind")
 _PERSON_SAID_FAILED = (
     "Neural rendering ran, then the game closed itself",
     "this time the game never started - see below",
@@ -380,6 +428,7 @@ def outcome(verdict: str) -> str | None:
     low = str(verdict or "").lower()
     if any(s.lower() in low for s in _PERSON_SAID_FAILED):
         return "failed"
-    if name in UNSEEN or name.startswith("unmapped") or name == "no verdict":
+    if (name in UNSEEN or name.startswith("unmapped") or name == "no verdict"
+            or any(s.lower() in low for s in _ASK)):
         return None
     return "failed"

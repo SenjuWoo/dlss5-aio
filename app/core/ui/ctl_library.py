@@ -1058,24 +1058,26 @@ class LibraryControl:
 
         def work():
             try:
-                self.q.put(("picked", (d, games.manual(Path(d)))))
+                self.q.put(("picked", (d, games.picked(Path(d)))))
             except Exception as e:
                 log.exception("reading the picked folder", e)
                 self.q.put(("picked", (d, None)))
         threading.Thread(target=work, daemon=True).start()
 
     def _on_picked(self, payload) -> None:
-        """The folder the person chose was read: open the game in it."""
-        d, g = payload
+        """The folder the person chose was read: open the game in it, or list
+        the games in it."""
+        d, found = payload
         self._side_line("")
-        if g is None or not g.exe:
+        found = [g for g in found or () if g.exe]
+        if not found:
             self.shell.error(i18n.t("add.no_exe"), i18n.t("add.no_exe_text", folder=d))
             return
-        # A game the scan already found, under a name the person did not
-        # search for: open that one, and bring it back if it was hidden - a
-        # second card for the same executable only merged on the next start.
-        same = next((x for x in self.all_games if getattr(x, "exe", None)
-                     and (x.exe == g.exe or x.folder == g.folder)), None)
+        if len(found) > 1:
+            self._add_several(found)
+            return
+        g = found[0]
+        same = self._listed(g)
         if same is not None:
             if str(same.folder) in self.hidden():
                 self.set_hidden(same, False)
@@ -1084,14 +1086,37 @@ class LibraryControl:
             self.shell.status(i18n.t("status.already_listed", game=same.name))
             self.open_game(same)
             return
-        self.all_games.insert(0, g)
-        try:
-            remember_manual(g.folder)
-        except Exception:
-            log.exception("remembering the added folder")
+        self._add_games([g])
+        self.open_game(g)
+
+    def _listed(self, g):
+        """A game the scan already found, under a name the person did not
+        search for: that one is opened, and brought back if it was hidden - a
+        second card for the same executable only merged on the next start."""
+        return next((x for x in self.all_games if getattr(x, "exe", None)
+                     and (x.exe == g.exe or x.folder == g.folder)), None)
+
+    def _add_games(self, new: list) -> None:
+        self.all_games[:0] = new
+        for g in new:
+            try:
+                remember_manual(g.folder)
+            except Exception:
+                log.exception("remembering the added folder")
         self.query = ""
         self.filter = "all"
-        self._read_rows([g])
+        self._read_rows(new)
         self.vr_page.games_changed()
         self.root.after(1, self.remember_library)
-        self.open_game(g)
+
+    def _add_several(self, found: list) -> None:
+        known = [(g, self._listed(g)) for g in found]
+        hidden = self.hidden()
+        back = [x for _g, x in known if x is not None and str(x.folder) in hidden]
+        if back:
+            self._hide(back, False)
+        new = [g for g, x in known if x is None]
+        self._add_games(new)
+        self.shell.show("library")
+        n = len(new)
+        self.shell.status(LiveText(lambda: i18n.tn("status.added_n", n)))
