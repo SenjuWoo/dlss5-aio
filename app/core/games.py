@@ -1464,7 +1464,9 @@ def same_exe_once(games: list) -> list:
             forced = bool(api_override(g.folder) or bitness_override(g.folder))
         except Exception:
             forced = False
-        return (bool(getattr(g, "installed", False)), forced)
+        # A folder games are kept in shows another game once its own is gone:
+        # the entry that game has by its own folder is the one to keep.
+        return (not is_shelf(Path(g.folder)), bool(getattr(g, "installed", False)), forced)
 
     at: dict = {}
     out = []
@@ -1546,9 +1548,11 @@ def _kept_games(shelf: Path, depth: int = 0) -> list[Game]:
             or any(pe.find_game_exes(p) for p in parts)):
         if len(found) < 2:
             return []
-        whole = manual(shelf)
-        if whole.exe and not any(p in whole.exe.parents for p in below if p not in parts):
-            found.insert(0, whole)
+        exe = next((x for x in pe.find_game_exes(shelf)
+                    if not any(p in x.parents for p in below if p not in parts)), None)
+        if exe:
+            found.insert(0, enrich(Game(name=display_name(shelf), folder=shelf, exe=exe, source="Manual",
+                                        exe_from="file")))
     if not found:
         found = [g for p in shelves if p.name.lower() in STORE_FOLDERS for g in _kept_games(p, depth + 1)]
     return same_exe_once(found)

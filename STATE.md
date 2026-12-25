@@ -26,7 +26,7 @@ What is true now, for whoever works here next. History is in `CHANGELOG.md` and 
 - Never re-dump `app/lang/*.json`: they are grouped by hand. Every key exists in all five files; a test checks that and that no English literal reaches the window.
 - `tests/test_all.py` is upstream's suite, adapted. It is one long script that ends at its first exception, so `check.py` leaves it out; `test_aio_m_engine_reference.py CLONE` runs it statement by statement and compares it with an upstream clone. Known differences are listed there with their reason.
 - A new verdict in `core/diagnose` needs its stage in `core/verdicts.py`: without one no other route is offered and a shared result says nothing. `test_aio_fix_verdicts.py` checks it.
-- What a person chose for a game is kept by its folder: name, hidden, graphics API, 32/64-bit, held DLSS files, own picture. Never give a listed game another folder.
+- What a person chose for a game is kept by its folder: name, hidden, graphics API, 32/64-bit, held DLSS files, own picture. Never give a listed game another folder; `_by_own_folders` carries them once, for a folder of games that 2.x listed as one.
 - Results shared from the app are issues of this repository. The list the app reads is DLSS5-Autopilot's own, so read and answer ours by hand.
 - Run tests with an isolated `LOCALAPPDATA`, `APPDATA`, `TEMP` and `TMP`; `check.py` does. Game folders, the registry and the driver's profiles are read-only for tests.
 - A PyInstaller stock start program is flagged by Defender's heuristics, so the release compiles its own (`scripts/Build-Bootloader.ps1`).

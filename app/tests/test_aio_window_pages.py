@@ -603,7 +603,7 @@ class Pages(unittest.TestCase):
                 a._on_picked(("C:/Games", None))
             self.assertEqual(error.call_count, 2)
 
-    def test_a_game_listed_by_the_folder_it_is_kept_in_is_remembered_by_its_own(self):
+    def test_a_hidden_game_comes_back_when_its_folder_is_added(self):
         a, before = self.app, list(self.app.all_games)
 
         def back():
@@ -611,29 +611,27 @@ class Pages(unittest.TestCase):
             for key in ("hidden_games", ctl_library.MANUAL_KEY):
                 prefs.set_(key, [])
             a._hidden_cache = None
-            a._recheck.clear()
             a.refresh("library")
         self.addCleanup(back)
         ice, bay = (replace(before[0], name=x, folder=Path(f"C:/Games/{x}"), exe=Path(f"C:/Games/{x}/{x}.exe"),
                             source="Manual") for x in ("Black Ice", "Bayonetta"))
-        listed = replace(ice, folder=Path("C:/Games"))
-        a.all_games.insert(0, listed)
-        prefs.set_(ctl_library.MANUAL_KEY, [str(listed.folder)])
         # hidden, and out of the list since its drive was away
         prefs.set_("hidden_games", [str(bay.folder)])
         a._hidden_cache = None
-
-        def kept() -> set:
-            return {Path(f) for f in prefs.get(ctl_library.MANUAL_KEY, [])}
         with patch.object(library, "save"), patch.object(a, "_read_rows"):
             a._on_picked(("C:/Games", [ice, bay]))
-            self.assertEqual(kept(), {listed.folder, ice.folder, bay.folder})
-            self.assertNotIn(str(bay.folder), a.hidden())
-            # one card, where everything chosen for it is kept
-            self.assertEqual([g.folder for g in a.all_games if g.exe == ice.exe], [listed.folder])
-            # and removed for good, not until the next scan
-            a.remove_game(listed)
-        self.assertEqual(kept(), {bay.folder})
+        self.assertNotIn(str(bay.folder), a.hidden())
+        self.assertEqual({Path(f) for f in prefs.get(ctl_library.MANUAL_KEY)}, {ice.folder, bay.folder})
+
+    def test_two_that_show_one_program_when_read_again_are_one_card(self):
+        a, before = self.app, list(self.app.all_games)
+        self.addCleanup(lambda: (setattr(a, "all_games", before), a.refresh("library")))
+        own = replace(before[0], name="Bayonetta", folder=Path("C:/Games/Bayonetta"),
+                      exe=Path("C:/Games/Bayonetta/Bayonetta.exe"), source="Manual", emu=None)
+        a.all_games = [replace(own, folder=Path("C:/Games")), own, *before]
+        with patch.object(library, "save"):
+            a._on_rechecked((a._recheck_id, {}, ["C:/Games"]))
+        self.assertEqual([g.folder for g in a.all_games if g.exe == own.exe], [own.folder])
 
     def test_a_game_picked_by_a_folder_inside_it_stays_where_it_is(self):
         a, before = self.app, list(self.app.all_games)

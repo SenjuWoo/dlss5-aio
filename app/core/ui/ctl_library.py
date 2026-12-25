@@ -16,8 +16,8 @@ import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
-from .. import (anticheat, community, components, diagnose, dlss, foldertree, games, gpu, installer, library, log,
-                prefs, sources, update)
+from .. import (anticheat, community, components, covers, diagnose, dlss, dlssupdate, foldertree, games, gpu,
+                installer, library, log, prefs, sources, update)
 from .. import i18n
 from . import art, imaging
 from . import theme as T
@@ -104,16 +104,51 @@ def with_manual(gs: list) -> list:
         if str(p).lower() in have or not p.is_dir():
             continue
         try:
-            g = games.manual(p)
+            found = [g for g in games.picked(p) if g.exe]
+            # a game's own folder that is called "Games": what is beside it
+            # has an entry of its own, or was removed
+            own = [g for g in found if g.folder == p]
+            if found and not own:
+                found = _by_own_folders(p, [g for g in found if str(g.folder).lower() not in have])
         except Exception:
             log.exception(f"reading the added folder {p}")
             continue
-        if g.exe:
+        for g in own or found:
             # after the scanned ones: a store's entry for the same exe wins
             # the one-entry-per-exe merge
             out.append(g)
-            have.add(str(p).lower())
+            have.add(str(g.folder).lower())
     return out
+
+
+def _by_own_folders(shelf: Path, found: list) -> list:
+    """Before 3.0 a folder of games was added as one game: the first program
+    found in it. From now on each game is remembered by its own folder, and
+    what was chosen for that entry stays with the game it stood for."""
+    first = games.manual(shelf)
+    for g in found:
+        remember_manual(g.folder)
+    g = next((g for g in found if g.exe == first.exe), None)
+    if g is not None:
+        for chosen, choose in ((games.api_override, games.set_api_override),
+                               (games.bitness_override, games.set_bitness_override)):
+            if chosen(shelf) and not chosen(g.folder):
+                choose(g.folder, chosen(shelf))
+            choose(shelf, None)
+        names = prefs.get(NAMES_KEY)
+        if isinstance(names, dict) and name_key(shelf) in names:
+            names = {name_key(g.folder): names[name_key(shelf)], **names}
+            del names[name_key(shelf)]
+            prefs.set_(NAMES_KEY, names)
+        if dlssupdate.held(first):
+            dlssupdate.set_held(g, True)
+            dlssupdate.set_held(first, False)
+        for kind, picture in covers.user(first).items():
+            if kind not in covers.user(g):
+                covers.set_user(g, kind, picture)
+        games.enrich(g)
+    forget_manual(shelf)
+    return found
 
 
 class LibraryControl:
@@ -303,9 +338,6 @@ class LibraryControl:
         key = name_key(g.folder)
         try:
             forget_manual(g.folder)
-            for f in map(Path, prefs.get(MANUAL_KEY, [])):
-                if g.exe and g.folder in f.parents and f in g.exe.parents:
-                    forget_manual(f)            # its own folder, see _remember_own_folder
         except Exception:
             log.exception("forgetting the added folder")
         self.all_games = [x for x in self.all_games
@@ -786,6 +818,10 @@ class LibraryControl:
         self._rows.update(rows)
         for f in folders:
             self._recheck.discard(f)
+        # read again, one can show the program of another
+        exes = [str(g.exe).lower() for g in self.all_games if g.exe and getattr(g, "emu", None) is None]
+        if len(set(exes)) < len(exes):
+            self.all_games = games.same_exe_once(self.all_games)
         if not self._recheck:
             self.remember_library()
         self.library_soon()
@@ -881,6 +917,7 @@ class LibraryControl:
         except Exception:
             log.exception("merging games two stores report")
         self.all_games = allg
+        self._names_cache = None        # see _by_own_folders
         self._rows = dict(rows)
         art.forget()
         n = len([g for g in allg if g.exe])
@@ -1080,7 +1117,6 @@ class LibraryControl:
         g = found[0]
         same = self._listed(g)
         if same is not None:
-            self._remember_own_folder(g, same)
             if str(same.folder) in self.hidden():
                 self.set_hidden(same, False)
             self.query = ""
@@ -1097,17 +1133,6 @@ class LibraryControl:
         second card for the same executable only merged on the next start."""
         return next((x for x in self.all_games if getattr(x, "exe", None)
                      and (x.exe == g.exe or x.folder == g.folder)), None)
-
-    @staticmethod
-    def _remember_own_folder(g, listed) -> None:
-        """A game listed by the folder it is kept in is remembered by its own
-        as well: a scan reads that folder as one game, and that can be another
-        one by then. The card stays, with everything chosen for its folder."""
-        if listed.source == "Manual" and games.is_shelf(listed.folder) and listed.folder in g.folder.parents:
-            try:
-                remember_manual(g.folder)
-            except Exception:
-                log.exception("remembering the added folder")
 
     def _add_games(self, new: list) -> None:
         self.all_games[:0] = new
@@ -1130,9 +1155,6 @@ class LibraryControl:
         back = [x or g for g, x in known if str((x or g).folder) in hidden]
         if back:
             self._hide(back, False)
-        for g, x in known:
-            if x is not None:
-                self._remember_own_folder(g, x)
         new = [g for g, x in known if x is None]
         self._add_games(new)
         self.shell.show("library")
