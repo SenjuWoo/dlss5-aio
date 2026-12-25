@@ -8,6 +8,7 @@ thread, the hidden-games list cached from settings.
 """
 from __future__ import annotations
 
+import copy
 import itertools
 import queue
 import threading
@@ -1100,13 +1101,17 @@ class LibraryControl:
         if not d:
             return
         self._side_line(i18n.t("status.reading_folder", folder=Path(d).name or d))
-        shown = next((x.exe for x in self.all_games if self.added_by_hand(x) and x.folder == Path(d)), None)
+        listed = list(self.all_games)
+        shown = next((x.exe for x in listed if self.added_by_hand(x) and x.folder == Path(d)), None)
 
         def work():
             found = split = None
             try:
                 found = games.picked(Path(d))
-                split = _by_own_folders(Path(d), found, shown)
+                g = _by_own_folders(Path(d), found, shown)
+                if g is not None:
+                    # one that is listed already, read with what was chosen there
+                    split = [(x, games.enrich(copy.copy(x))) for x in listed if x.folder == g.folder]
             except Exception as e:
                 log.exception("reading the picked folder", e)
             self.q.put(("picked", (d, found, split)))
@@ -1139,17 +1144,16 @@ class LibraryControl:
         self._add_games([g])
         self.open_game(g)
 
-    def _drop_split(self, shelf: Path, g) -> None:
-        """The card _by_own_folders split gives way to its games. The one that
-        got its choices is read again with them when it is listed already."""
+    def _drop_split(self, shelf: Path, read: list) -> None:
+        """The card _by_own_folders split gives way to its games. `read` holds
+        those listed already, each with a copy read again since."""
         self._names_cache = None
         for x in [x for x in self.all_games if self.added_by_hand(x) and x.folder == shelf]:
             self.all_games = [y for y in self.all_games if y is not x]
             self.forget_row(x)
-        listed = [x for x in self.all_games if x.folder == g.folder]
-        if listed:
-            self._recheck.add(str(g.folder))
-            self._recheck_changed(listed)
+        for x, now in read:
+            self.forget_row(x)
+            vars(x).update(vars(now))
         self.remember_library()
 
     def _listed(self, g):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import re
 import sys
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -17,7 +18,7 @@ sys.path[:0] = [str(APP), str(APP / "tests"), str(APP / "_tools")]
 import test_aio_window as window  # noqa: E402
 import ui_shots  # noqa: E402
 from core import dlssupdate as du  # noqa: E402
-from core import community, i18n, installer, ledger, library, prefs, putback, remixlist, reportout, verdicts  # noqa: E402
+from core import community, games, i18n, installer, ledger, library, prefs, putback, remixlist, reportout, verdicts  # noqa: E402
 from core.i18n import t, t_in, tn  # noqa: E402
 from core.ui import app as uiapp  # noqa: E402
 from core.said import drawn  # noqa: E402
@@ -636,22 +637,65 @@ class Pages(unittest.TestCase):
         shelf = Path("C:/Games")
         ice, bay = (replace(before[0], name=x, folder=shelf / x, exe=shelf / x / f"{x}.exe", source="Manual")
                     for x in ("Black Ice", "Bayonetta"))
-        for split in (None, ice, bay):
-            with self.subTest(split=split and split.name):
-                shown = split or ice
+        for split in (False, True):
+            with self.subTest(split=split):
                 # listed by the scan, with a program the person chose
-                known = replace(bay, source="Folder", exe=bay.folder / "BayonettaDX.exe")
-                a.all_games = [replace(shown, folder=shelf), known, *before]
-                a._recheck.clear()
-                with patch.object(library, "save") as save, patch.object(a, "_read_rows"), \
-                        patch.object(a, "_recheck_changed") as again:
-                    a._on_picked((str(shelf), [ice, bay], split))
+                known = replace(bay, source="Folder", exe=bay.folder / "BayonettaDX.exe", api="?")
+                a.all_games = [replace(bay if split else ice, folder=shelf), known, *before]
+                a._rows[(str(known.folder), str(known.exe))] = next(r for r in a._rows.values() if r)
+                with patch.object(library, "save") as save, patch.object(a, "_read_rows"):
+                    a._on_picked((str(shelf), [ice, bay], [(known, replace(known, api="DX9"))] if split else None))
                 self.assertEqual([g.folder for g in a.all_games if shelf in (g.folder, g.folder.parent)],
                                  [ice.folder, bay.folder] if split else [shelf, bay.folder])
-                # read again with what was chosen for the card, and saved without it
-                self.assertEqual([c.args for c in again.call_args_list], [([known],)] if split is bay else [])
+                # what was chosen for the card is there before a page reads it
+                self.assertIn(known, a.all_games)
+                self.assertEqual((known.api, known.source), ("DX9" if split else "?", "Folder"))
+                self.assertEqual((str(known.folder), str(known.exe)) in a._rows, not split)
                 if split:
                     self.assertNotIn(shelf, [g.folder for g in save.call_args.args[0]])
+
+    def test_a_folder_added_again_gives_its_choices_to_the_game_on_its_card(self):
+        """The whole way, with real files: the dialog, the reading, the cards."""
+        from test_aio_fix_library import program
+        import tempfile
+        from tkinter import filedialog
+        a, before = self.app, list(self.app.all_games)
+        tmp = tempfile.TemporaryDirectory(prefix="aio_pages_")
+        self.addCleanup(tmp.cleanup)
+        shelf = Path(tmp.name).resolve() / "Games"
+
+        def back():
+            a.all_games = before
+            a._recheck.clear()
+            prefs.set_(ctl_library.MANUAL_KEY, [])
+            a._names_cache = None
+            a.refresh("library")
+        self.addCleanup(back)
+        for name in ("Alpha", "Beta"):
+            program(shelf / name / f"{name}.exe", 4000)
+        prefs.set_(ctl_library.MANUAL_KEY, [str(shelf)])
+        games.set_api_override(shelf, "DX9")
+        # its card shows Beta; a reading now would show Alpha
+        card = games.Game("Games", shelf, exe=shelf / "Beta" / "Beta.exe", source="Manual", exe_from="file")
+        beta = games.enrich(games.Game("Beta", shelf / "Beta", source="Folder"))
+        self.assertNotEqual(beta.api, "DX9")
+        a.all_games = [card, beta, *before]
+        got = []
+        with patch.object(filedialog, "askdirectory", lambda **k: shelf.as_posix()), \
+                patch.object(a.q, "put", got.append), patch.object(library, "save"), \
+                patch.object(a, "_read_rows"):
+            a.pick_folder()
+            until = time.monotonic() + 20
+            while not got and time.monotonic() < until:
+                time.sleep(0.02)
+            (kind, payload), = got
+            self.assertEqual(kind, "picked")
+            a._on_picked(payload)
+        self.assertEqual({g.name: (g.folder.name, g.api == "DX9", g.source) for g in a.all_games
+                          if shelf in (g.folder, g.folder.parent)},
+                         {"Alpha": ("Alpha", False, "Manual"), "Beta": ("Beta", True, "Folder")})
+        self.assertEqual(prefs.get(ctl_library.MANUAL_KEY), [str(shelf / "Alpha")])
+        games.set_api_override(shelf / "Beta", None)
 
     def test_two_that_show_one_program_when_read_again_are_one_card(self):
         a, before = self.app, list(self.app.all_games)
