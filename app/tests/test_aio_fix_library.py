@@ -612,8 +612,9 @@ class FoldersOfGames(Case):
                 picture.parent.mkdir(parents=True)
                 picture.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(64))
                 found = games.picked(d)
-                ctl_library._by_own_folders(d, found)
                 a, b = found
+                # nothing on screen: the program a scan would show
+                self.assertIs(ctl_library._by_own_folders(d, found, old.exe if more else None), a)
                 self.assertEqual((a.name, a.folder, b.name), ("Alpha", d / "Alpha", "Beta"))
                 self.assertFalse(ctl_library.added(d))
                 self.assertEqual((a.api, games.api_override(b.folder), games.api_override(d)), ("DX12", "", ""))
@@ -628,7 +629,10 @@ class FoldersOfGames(Case):
         games.set_api_override(d, "DX9")
         found = games.picked(d)
         self.assertEqual([g.name for g in found], ["Zeta"])
-        ctl_library._by_own_folders(d, found)
+        self.assertIsNone(ctl_library._by_own_folders(d, found, None))
+        # a scan would show Zeta by now, the card shows a game whose drive is away
+        found = games.picked(d)
+        self.assertIsNone(ctl_library._by_own_folders(d, found, d / "Alpha" / "Alpha.exe"))
         self.assertEqual((ctl_library.added(d), games.api_override(d), games.api_override(found[0].folder)),
                          (True, "DX9", ""))
 

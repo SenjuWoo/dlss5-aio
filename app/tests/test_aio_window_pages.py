@@ -584,7 +584,7 @@ class Pages(unittest.TestCase):
         a.set_hidden(before[1], True)
         with patch.object(ctl_library, "remember_manual") as remember, patch.object(a, "remember_library") as saved, \
                 patch.object(a, "_read_rows") as read:
-            a._on_picked(("C:/Games", [*new, replace(before[1]), before[2]]))
+            a._on_picked(("C:/Games", [*new, replace(before[1]), before[2]], None))
             self.pump(0.05)
             self.assertEqual([c.args[0] for c in remember.call_args_list], [g.folder for g in new])
             self.assertEqual(read.call_args_list[0].args[0], new)
@@ -596,11 +596,11 @@ class Pages(unittest.TestCase):
                 a.set_language(code)
                 self.assertEqual(self.shell.status_text, tn("status.added_n", 2))
             # every one of them is there already
-            a._on_picked(("C:/Games", [replace(g) for g in new]))
+            a._on_picked(("C:/Games", [replace(g) for g in new], None))
             self.assertEqual(a.all_games, new + before)
             with patch.object(self.shell, "error") as error:
-                a._on_picked(("C:/Games", [replace(new[0], exe=None)]))
-                a._on_picked(("C:/Games", None))
+                a._on_picked(("C:/Games", [replace(new[0], exe=None)], None))
+                a._on_picked(("C:/Games", None, None))
             self.assertEqual(error.call_count, 2)
 
     def test_a_hidden_game_comes_back_when_its_folder_is_added(self):
@@ -619,7 +619,7 @@ class Pages(unittest.TestCase):
         prefs.set_("hidden_games", [str(bay.folder)])
         a._hidden_cache = None
         with patch.object(library, "save"), patch.object(a, "_read_rows"):
-            a._on_picked(("C:/Games", [ice, bay]))
+            a._on_picked(("C:/Games", [ice, bay], None))
         self.assertNotIn(str(bay.folder), a.hidden())
         self.assertEqual({Path(f) for f in prefs.get(ctl_library.MANUAL_KEY)}, {ice.folder, bay.folder})
 
@@ -628,6 +628,7 @@ class Pages(unittest.TestCase):
 
         def back():
             a.all_games = before
+            a._recheck.clear()
             prefs.set_(ctl_library.MANUAL_KEY, [])
             a._names_cache = None
             a.refresh("library")
@@ -635,16 +636,22 @@ class Pages(unittest.TestCase):
         shelf = Path("C:/Games")
         ice, bay = (replace(before[0], name=x, folder=shelf / x, exe=shelf / x / f"{x}.exe", source="Manual")
                     for x in ("Black Ice", "Bayonetta"))
-        for split in (False, True):
-            card, known = replace(ice, folder=shelf), replace(bay, source="Folder", api="?")
-            a.all_games = [card, known, *before]
-            prefs.set_(ctl_library.MANUAL_KEY, [] if split else [str(shelf)])
-            with patch.object(library, "save"), patch.object(a, "_read_rows"):
-                a._on_picked((str(shelf), [ice, bay]))
-            self.assertEqual([g.folder for g in a.all_games if shelf in (g.folder, g.folder.parent)],
-                             [ice.folder, bay.folder] if split else [shelf, bay.folder])
-            # read with what was chosen for the card
-            self.assertEqual((known.api, known.source), (bay.api, "Folder"))
+        for split in (None, ice, bay):
+            with self.subTest(split=split and split.name):
+                shown = split or ice
+                # listed by the scan, with a program the person chose
+                known = replace(bay, source="Folder", exe=bay.folder / "BayonettaDX.exe")
+                a.all_games = [replace(shown, folder=shelf), known, *before]
+                a._recheck.clear()
+                with patch.object(library, "save") as save, patch.object(a, "_read_rows"), \
+                        patch.object(a, "_recheck_changed") as again:
+                    a._on_picked((str(shelf), [ice, bay], split))
+                self.assertEqual([g.folder for g in a.all_games if shelf in (g.folder, g.folder.parent)],
+                                 [ice.folder, bay.folder] if split else [shelf, bay.folder])
+                # read again with what was chosen for the card, and saved without it
+                self.assertEqual([c.args for c in again.call_args_list], [([known],)] if split is bay else [])
+                if split:
+                    self.assertNotIn(shelf, [g.folder for g in save.call_args.args[0]])
 
     def test_two_that_show_one_program_when_read_again_are_one_card(self):
         a, before = self.app, list(self.app.all_games)
@@ -663,7 +670,7 @@ class Pages(unittest.TestCase):
                          exe=Path("C:/Stuff/MyGame/Binaries/Win64/MyGame.exe"), source="Manual")
         a.all_games.insert(0, listed)
         with patch.object(ctl_library, "remember_manual") as remember, patch.object(a, "open_game") as opened:
-            a._on_picked((str(listed.exe.parent), [replace(listed, folder=listed.exe.parent)]))
+            a._on_picked((str(listed.exe.parent), [replace(listed, folder=listed.exe.parent)], None))
         remember.assert_not_called()
         opened.assert_called_once_with(listed)
         self.assertEqual(listed.folder, Path("C:/Stuff/MyGame"))
