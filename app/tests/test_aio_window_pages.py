@@ -17,7 +17,7 @@ sys.path[:0] = [str(APP), str(APP / "tests"), str(APP / "_tools")]
 import test_aio_window as window  # noqa: E402
 import ui_shots  # noqa: E402
 from core import dlssupdate as du  # noqa: E402
-from core import community, i18n, installer, ledger, prefs, putback, remixlist, reportout, verdicts  # noqa: E402
+from core import community, games, i18n, installer, ledger, library, prefs, putback, remixlist, reportout, verdicts  # noqa: E402
 from core.i18n import t, t_in, tn  # noqa: E402
 from core.ui import app as uiapp  # noqa: E402
 from core.said import drawn  # noqa: E402
@@ -603,22 +603,63 @@ class Pages(unittest.TestCase):
                 a._on_picked(("C:/Games", None))
             self.assertEqual(error.call_count, 2)
 
-    def test_a_game_listed_by_the_folder_it_is_kept_in_is_remembered_by_its_own(self):
+    def test_a_game_listed_by_the_folder_it_is_kept_in_moves_to_its_own(self):
         a, before = self.app, list(self.app.all_games)
-        self.addCleanup(lambda: (a.all_games.__setitem__(slice(None), before), prefs.set_("hidden_games", []),
-                                 prefs.set_(ctl_library.MANUAL_KEY, []), setattr(a, "_hidden_cache", None),
-                                 a.refresh("library")))
+
+        def back():
+            a.all_games[:] = before
+            for key in ("hidden_games", ctl_library.MANUAL_KEY):
+                prefs.set_(key, [])
+            prefs.set_(ctl_library.NAMES_KEY, {})
+            prefs.set_("api_override", {})
+            a._hidden_cache = a._names_cache = None
+            a._recheck.clear()
+            a.refresh("library")
+        self.addCleanup(back)
         ice, bay = (replace(before[0], name=x, folder=Path(f"C:/Games/{x}"), exe=Path(f"C:/Games/{x}/{x}.exe"),
                             source="Manual") for x in ("Black Ice", "Bayonetta"))
-        a.all_games.insert(0, replace(ice, folder=Path("C:/Games")))
-        prefs.set_(ctl_library.MANUAL_KEY, [str(Path("C:/Games"))])
+        listed = replace(ice, name="Games", folder=Path("C:/Games"))
+        a.all_games.insert(0, listed)
+        a._rows[(str(listed.folder), str(listed.exe))] = row = next(r for r in a._rows.values() if r)
+        prefs.set_(ctl_library.MANUAL_KEY, [str(listed.folder)])
+        prefs.set_(ctl_library.NAMES_KEY, {ctl_library.name_key(listed.folder): "My Ice"})
+        a._names_cache = None
+        games.set_api_override(listed.folder, "DX12")
         # hidden, and out of the list since its drive was away
         prefs.set_("hidden_games", [str(bay.folder)])
         a._hidden_cache = None
-        with patch.object(a, "remember_library"), patch.object(a, "_read_rows"):
+        with patch.object(library, "save") as save, patch.object(a, "_read_rows"):
             a._on_picked(("C:/Games", [ice, bay]))
         self.assertEqual({Path(f) for f in prefs.get(ctl_library.MANUAL_KEY, [])}, {ice.folder, bay.folder})
         self.assertNotIn(str(bay.folder), a.hidden())
+        # the card itself, and what was chosen for it
+        self.assertEqual((listed.folder, listed.name, a.shown_name(listed)), (ice.folder, "Black Ice", "My Ice"))
+        self.assertEqual((games.api_override(ice.folder), games.api_override(Path("C:/Games"))), ("DX12", ""))
+        self.assertIs(a._rows.get((str(ice.folder), str(ice.exe))), row)
+        self.assertTrue(save.called)
+
+    def test_a_game_picked_by_a_folder_inside_it_stays_where_it_is(self):
+        a, before = self.app, list(self.app.all_games)
+        self.addCleanup(lambda: (a.all_games.__setitem__(slice(None), before), a.refresh("library")))
+        listed = replace(before[0], name="MyGame", folder=Path("C:/Stuff/MyGame"),
+                         exe=Path("C:/Stuff/MyGame/Binaries/Win64/MyGame.exe"), source="Manual")
+        a.all_games.insert(0, listed)
+        with patch.object(ctl_library, "remember_manual") as remember, patch.object(a, "open_game") as opened:
+            a._on_picked((str(listed.exe.parent), [replace(listed, folder=listed.exe.parent)]))
+        remember.assert_not_called()
+        opened.assert_called_once_with(listed)
+        self.assertEqual(listed.folder, Path("C:/Stuff/MyGame"))
+
+    def test_the_library_is_saved_while_games_are_still_read(self):
+        """One added while another was read was gone when the window closed;
+        what is not read yet is read again on the next start."""
+        a = self.app
+        g = next(x for x in a.all_games if x.exe)
+        self.addCleanup(a._recheck.discard, str(g.folder))
+        a._recheck.add(str(g.folder))
+        with patch.object(library, "save") as save, patch.object(a, "_rows", {("a", "b"): False}):
+            a.remember_library()
+        self.assertIn(str(g.folder), save.call_args.args[4])
 
     def test_the_history_and_my_pc_are_in_the_window_s_language(self):
         a = self.app

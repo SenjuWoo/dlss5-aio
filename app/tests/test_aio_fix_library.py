@@ -531,8 +531,25 @@ class FoldersOfGames(Case):
         self.assertEqual(self.picked(d), [("Bayonetta", "Bayonetta/Content"), ("Black Ice", "Black Ice/Content")])
 
     def test_a_tool_beside_the_games_does_not_stand_for_them(self):
-        d = self.folder("Alpha/Alpha.exe", "Beta/Beta.exe", "7z2409-x64.exe", "System/")
-        self.assertEqual(self.picked(d), [("Alpha", "Alpha"), ("Beta", "Beta")])
+        for beside in (("7z2409-x64.exe", "System/"), ("tool.exe", "tool.dll"), ("x86/helper.exe",),
+                       ("Tools/LevelEditor.exe", "Mods/ModManager.exe")):
+            with self.subTest(beside=beside):
+                self.assertEqual(self.picked(self.folder("Alpha/Alpha.exe", "Beta/Beta.exe", *beside)),
+                                 [("Alpha", "Alpha"), ("Beta", "Beta")])
+
+    def test_a_store_s_own_program_is_not_a_game(self):
+        self.assertEqual(self.picked(self.folder(
+            "Riot Client/RiotClientServices.exe", "VALORANT/live/VALORANT.exe", name="Riot Games")),
+            [("VALORANT", "VALORANT")])
+        d = self.folder("Ubisoft Game Launcher/UbisoftConnect.exe", "Ubisoft Game Launcher/upc.dll",
+                        "Ubisoft Game Launcher/games/Anno/Anno.exe", name="Ubisoft")
+        for at in (d, d / "Ubisoft Game Launcher"):
+            self.assertEqual([(g.name, g.folder.name) for g in games.picked(at)], [("Anno", "Anno")])
+        d = self.folder("Ubisoft Game Launcher/UbisoftConnect.exe", "Ubisoft Game Launcher/games/",
+                        "Ubisoft Game Launcher Core/UpcElevationService.exe", name="Ubisoft")
+        self.assertEqual((games.picked(d), games.picked(d / "Ubisoft Game Launcher")), ([], []))
+        d = self.folder("Library/Alpha/Alpha.exe", name="Amazon Games")
+        self.assertEqual(self.picked(d), [("Alpha", "Library/Alpha")])
 
     def test_a_folder_that_leads_back_to_itself_ends(self):
         d = self.folder("Alpha/Alpha.exe")
@@ -544,10 +561,16 @@ class FoldersOfGames(Case):
         for files, name in ((("Ice.exe", "ice.dll", "Tools/Tool.exe", "Server/Server.exe"), "Games"),
                             (("Engine/Binaries/Win64/Prereq.exe", f"Ice/Binaries/Win64/{self.SHIP}", "Other/a.exe"),
                              "Games"),
-                            (("Ice.exe",), "Games"), (("One/One.exe", "Two/Two.exe"), "Collection")):
+                            (("Ice.exe",), "Games"), (("One/One.exe", "Two/Two.exe"), "Collection"),
+                            (("Ice.exe", "Tools/LevelEditor.exe"), "Games"),
+                            (("Ice.exe", "Mods/ModManager.exe"), "Games"),
+                            (("bin/Ice.exe", "Kit/Kit.exe"), "Games")):
             with self.subTest(files=files):
                 d = self.folder(*files, name=name)
-                self.assertEqual([g.folder for g in games.picked(d)], [d])
+                got = games.picked(d)
+                self.assertEqual([g.folder for g in got], [d])
+                if "Ice.exe" in files:
+                    self.assertEqual(got[0].exe, d / "Ice.exe")
         self.assertEqual(len(games.picked(self.folder("Ice.exe") / "Ice.exe")), 1)
         self.assertEqual([g.exe for g in games.picked(self.root / "gone" / "Games")], [None])
 

@@ -38,7 +38,7 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - Battle.net games are found through the launcher's own entries in Windows, wherever they are installed.
 - A game with an online mode says so before a DLL is changed, and **update all** leaves out games that are only played online.
 - DLSS files that a mod brought are shown and left alone.
-- A game kept in a folder such as `Games` or `Game` is listed under its own name, and choosing a folder that only holds games adds every game in it (#5).
+- A game kept in a folder such as `Games` or `Game` is listed under its own name, and choosing a folder games are kept in, such as `Games` or `SteamLibrary`, adds every game in it (#5).
 - Baldur's Gate 3: `bg3.exe` is set up for Vulkan, which it draws with. It was read as DirectX 12. The page says that `bg3_dx11.exe` is the other one.
 - ELDEN RING and NIGHTREIGN say before an installation what Easy Anti-Cheat means for it and how to start the game offline (#6).
 
@@ -46,7 +46,7 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - After "The add-on's pipeline failed" and other failures the app did not count as one, the next route is now offered (#9). When frames had been drawn before it, the app says so and asks you.
 - A shared result that did not work also says what the check found: the step that failed, or the file Windows saw crashing (#9). The question before it opens shows the same words.
 - A shared result, the measurement and the work area belong to the route that was played, also when another one is selected on the page by then (#6).
-- **share the result** no longer appears before the game was started, or after an installation that did not finish.
+- When there is no trace that the game was started, **share the result** asks you instead of noting a failure. It no longer appears after an installation that did not finish.
 
 **Faster**
 - A scan reads several games at a time and each folder once; the watcher in the tray uses a fraction of the processor time it did; the library and the DLSS files page only draw what is on screen, so 400 games open as fast as 40.

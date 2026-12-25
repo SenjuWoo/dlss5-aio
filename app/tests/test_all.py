@@ -5774,8 +5774,9 @@ with _ui_isolated(), _ui_threads(run=False) as _th56:
     check("...and writes it after a scan",
           _saved56() == ["Cached Game", "Scanned Game"], _saved56())
 
-    # A folder chosen by hand: its row is read on a worker, and the library is
-    # written when that row lands - not before, with the row missing.
+    # A folder chosen by hand: its row is read on a worker. The library is
+    # written before that too (a window closed meanwhile lost the game), and
+    # again when the row lands.
     _g56c = _ui_game(name="Picked Game")
     _c56.root.after = lambda ms, fn=None, *a: fn and fn()
     from tkinter import filedialog as _fd56
@@ -5786,8 +5787,8 @@ with _ui_isolated(), _ui_threads(run=False) as _th56:
     _before56 = _saved56()
     _th56.go()
     _c56.pump()
-    check("...and again when a folder is chosen, once its row is read",
-          "Picked Game" not in _before56 and "Picked Game" in _saved56(),
+    check("...and when a folder is chosen, before and after its row is read",
+          "Picked Game" in _before56 and "Picked Game" in _saved56(),
           (_before56, _saved56()))
     _c56.game = _g56c
     _lib.FILE.unlink(missing_ok=True)

@@ -734,10 +734,8 @@ class LibraryControl:
 
     # ------------------------------------------------------------ the saved library
     def remember_library(self) -> None:
-        if self._recheck:
-            return
         if self.have_library() and (self._rows or not library.FILE.is_file()):
-            library.save(self.all_games, self._rows, update.VERSION, self._sm())
+            library.save(self.all_games, self._rows, update.VERSION, self._sm(), frozenset(self._recheck))
 
     def load_cached(self) -> bool:
         try:
@@ -1079,9 +1077,9 @@ class LibraryControl:
         g = found[0]
         same = self._listed(g)
         if same is not None:
-            self._by_its_own_folder(g, same)
             if str(same.folder) in self.hidden():
                 self.set_hidden(same, False)
+            self._by_its_own_folder(g, same)
             self.query = ""
             self.filter = "all"
             self.shell.status(i18n.t("status.already_listed", game=same.name))
@@ -1097,17 +1095,33 @@ class LibraryControl:
         return next((x for x in self.all_games if getattr(x, "exe", None)
                      and (x.exe == g.exe or x.folder == g.folder)), None)
 
-    @staticmethod
-    def _by_its_own_folder(g, listed) -> None:
-        """A game listed through the folder it is kept in is remembered by its
-        own from now on: the next full scan would read that folder as one
-        game, and that can be another one by then."""
-        if listed.source == "Manual" and listed.folder in g.folder.parents:
-            try:
-                forget_manual(listed.folder)
-                remember_manual(g.folder)
-            except Exception:
-                log.exception("remembering the added folder")
+    def _by_its_own_folder(self, g, listed) -> None:
+        """A game listed through the folder it is kept in is listed by its own
+        from now on, with what was chosen for it: the next scan would read
+        that folder as one game, and that can be another one by then."""
+        old = listed.folder
+        if listed.source != "Manual" or not games.is_shelf(old) or old not in g.folder.parents:
+            return
+        try:
+            for chosen, choose in ((games.api_override, games.set_api_override),
+                                   (games.bitness_override, games.set_bitness_override)):
+                if chosen(old):
+                    choose(g.folder, chosen(old))
+                    choose(old, None)
+            names = dict(self._names())
+            if name_key(old) in names:
+                names[name_key(g.folder)] = names.pop(name_key(old))
+                prefs.set_(NAMES_KEY, names)
+                self._names_cache = names
+            forget_manual(old)
+            remember_manual(g.folder)
+        except Exception:
+            log.exception("remembering the added folder")
+        row = self._rows.pop((str(old), str(listed.exe)), None)
+        listed.folder, listed.name = g.folder, g.name
+        if row is not None:
+            self._rows[(str(g.folder), str(listed.exe))] = row
+        self.remember_library()
 
     def _add_games(self, new: list) -> None:
         self.all_games[:0] = new

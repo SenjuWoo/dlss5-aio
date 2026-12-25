@@ -3082,13 +3082,7 @@ class GameControl:
     def share_offer(self) -> bool:
         """'share result': never for an install with the neural pass off
         ("test without DLSS 5") - that session is not a result of the route -
-        nor before the game was started or the install finished: that was
-        shared as "did not work". With OptiScaler's log off nobody knows
-        whether it was started, and the person is asked."""
-        d = self._last_diag
-        if (getattr(d, "never_ran", False)
-                and not str(getattr(d, "verdict", "")).startswith("OptiScaler's log is off")):
-            return False
+        nor for one that did not finish."""
         e = getattr(self, "entry", {}) or {}
         man = e.get("manifest")
         return not ((isinstance(man, dict) and (man.get("nr_off") or man.get("complete") is False))
@@ -3117,8 +3111,14 @@ class GameControl:
             man = {}                # another install's build and settings
         from .. import verdicts
         seen = verdicts.outcome(str(getattr(rep, "verdict", "")))
+        # No trace of a start: only the person knows whether they played. A
+        # game that ran and logged nothing is worth sharing; one that was not
+        # started yet went out as "did not work".
+        unseen = getattr(rep, "never_ran", False) is True
+        if unseen:
+            seen = None
         said_by = ""
-        if self._last_crash is not None:
+        if self._last_crash is not None and not unseen:
             # Windows recorded the game faulting: an answer, on any route -
             # and marked, or a "confirm in the tab" verdict beside it would
             # leave the failure out of the list as an unseen outcome.

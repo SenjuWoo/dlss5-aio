@@ -1098,7 +1098,7 @@ def found_by_the_check(findings, crash: str = "") -> list[str]:
     said: list[str] = []
     for level in ("bad", "warn"):
         said = said or [str(f.title) for f in findings if getattr(f, "level", "") == level]
-    if crash and not any("Windows recorded" in x for x in said):
+    if crash and not any("Windows recorded" in x for x in said[:3]):
         said.insert(0, f"Windows recorded: {crash}")
     # Windows names some files with their folder, and cleaning a path takes
     # the rest of the line with it: the file and the error code are the point

@@ -615,6 +615,8 @@ class GamePageTests(unittest.TestCase):
         # Windows names some files with their folder: the file and the code stay
         self.assertEqual(community.found_by_the_check([], r"Game.exe faulted in C:\Program Files (x86)\A b\x.dll 0xC0000005"),
                          ["Windows recorded: Game.exe faulted in x.dll 0xC0000005"])
+        many = [SimpleNamespace(level="bad", title=x) for x in ("One.", "Two.", "Three.", "Windows recorded: y.dll")]
+        self.assertEqual(community.found_by_the_check(many, "y.dll")[0], "Windows recorded: y.dll")
         # the person's own answer is not a finding, and hides none
         rep.findings[2].title = "In the game you answered: it does not work."
         self.assertEqual(community.found_by_the_check(rep.findings), ["Running on zero-motion guides."])
@@ -656,25 +658,27 @@ class GamePageTests(unittest.TestCase):
             self.assertIn("- build: " + ("optiscaler v0.9, dlssnr 310.8.0" if installed == dlss.OPTI else "-") + "\n", url)
             self.assertIn("OptiScaler could not take the swapchain over", ask.call_args.args[1])
 
-    def test_nothing_is_shared_before_the_game_was_started(self):
+    def test_the_person_says_whether_a_game_without_a_trace_was_played(self):
+        """No log is what a game shows that was not started, and what one
+        shows that loaded nothing: the first went out as "did not work"."""
         a = self.app
+        self.record()
+        self.enter()
         rep = diagnose.Report(route=dlss.FEEDER)
-        rep.verdict = "Not started since the install - run the game once, then check again."
-        rep.never_ran = True
-        with patch.object(a, "_last_diag", rep, create=True), patch.object(a, "_last_crash", None, create=True), \
-                patch.object(a, "entry", {"manifest": {"path": dlss.FEEDER}}, create=True):
-            self.assertFalse(a.share_offer())
-            # a fault in another folder's file does not make it a session
-            with patch.object(a, "_last_crash", SimpleNamespace(module="ntdll.dll")):
-                self.assertFalse(a.share_offer())
-            rep.never_ran = False
+        rep.verdict, rep.never_ran = "Not started since the install - run the game once, then check again.", True
+        a._last_diag = rep
+        # a fault that is not this install's leaves it at that
+        for crash in (None, wincrash.Crash("", "Game.exe", r"C:\Windows\System32\ntdll.dll", "0xC0000005", "")):
+            a._last_crash = crash
             self.assertTrue(a.share_offer())
-            a.entry["manifest"]["complete"] = False
-            self.assertFalse(a.share_offer())
-            # nobody can tell, so the person is asked
-            a.entry["manifest"]["complete"] = True
-            rep.never_ran, rep.verdict = True, "OptiScaler's log is off - install again to switch it on, then play once."
-            self.assertTrue(a.share_offer())
+            with patch.object(self.shell, "ask", side_effect=[False, False]) as ask, \
+                    patch.object(community, "record", wraps=community.record) as record:
+                a.share_result()
+            self.assertEqual(ask.call_args_list[0].args[1], t("ask.did_it_show"))
+            self.assertEqual((record.call_args.args[2], record.call_args.kwargs["said_by"]), ("failed", "person"))
+        # an install that did not finish was no session
+        a.entry["manifest"]["complete"] = False
+        self.assertFalse(a.share_offer())
 
     def test_a_lighter_work_area_is_offered_for_the_installed_route_only(self):
         """The page's value belongs to the route shown: after a crash at 40%
