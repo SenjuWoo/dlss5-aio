@@ -1464,9 +1464,9 @@ def same_exe_once(games: list) -> list:
             forced = bool(api_override(g.folder) or bitness_override(g.folder))
         except Exception:
             forced = False
-        # A folder games are kept in shows another game once its own is gone:
-        # the entry that game has by its own folder is the one to keep.
-        return (not is_shelf(Path(g.folder)), bool(getattr(g, "installed", False)), forced)
+        # A folder games are kept in shows another game once its own is gone,
+        # and that one has an entry by its own folder.
+        return (bool(getattr(g, "installed", False)), forced, not is_shelf(Path(g.folder)))
 
     at: dict = {}
     out = []

@@ -38,7 +38,7 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - Battle.net games are found through the launcher's own entries in Windows, wherever they are installed.
 - A game with an online mode says so before a DLL is changed, and **update all** leaves out games that are only played online.
 - DLSS files that a mod brought are shown and left alone.
-- A game kept in a folder such as `Games` or `Game` is listed under its own name, and choosing a folder games are kept in, such as `Games` or `SteamLibrary`, adds every game in it (#5). One that was added as a single game before is split into its games, and what you chose for it stays with the game it stood for.
+- A game kept in a folder such as `Games` or `Game` is listed under its own name, and choosing a folder games are kept in, such as `Games` or `SteamLibrary`, adds every game in it (#5). A folder that an earlier version added as one game is split when you add it again; what you chose for it goes to the game it stood for.
 - Baldur's Gate 3: `bg3.exe` is set up for Vulkan, which it draws with. It was read as DirectX 12. The page says that `bg3_dx11.exe` is the other one.
 - ELDEN RING and NIGHTREIGN say before an installation what Easy Anti-Cheat means for it and how to start the game offline (#6).
 

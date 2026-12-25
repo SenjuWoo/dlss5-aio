@@ -592,47 +592,59 @@ class FoldersOfGames(Case):
         self.assertEqual(len(games.picked(self.folder("Ice.exe") / "Ice.exe")), 1)
         self.assertEqual([g.exe for g in games.picked(self.root / "gone" / "Games")], [None])
 
-    def test_an_entry_of_2_x_for_the_whole_folder_becomes_its_games(self):
-        """It stood for one of them, and for another one when that was gone."""
+    def test_an_entry_of_2_x_for_the_whole_folder_is_split_when_it_is_added_again(self):
+        """It stood for one of them. What was chosen for it goes there, also
+        when the game's own folder starts another program."""
         self.set(covers, "ROOT", self.root / "covers")
-        d = self.folder("Alpha/Alpha.exe", "Beta/Beta.exe")
-        old, listed = games.manual(d), d / "Alpha"
-        self.assertEqual(old.exe, listed / "Alpha.exe")
+        for more in ((), ("Alpha/Config.exe",)):
+            with self.subTest(more=more):
+                d = self.folder("Alpha/Alpha.exe", *more, "Beta/Beta.exe")
+                if more:
+                    program(d / more[0], 90000)
+                prefs.set_(ctl_library.MANUAL_KEY, [str(d)])
+                games.set_api_override(d, "DX12")
+                prefs.set_(ctl_library.NAMES_KEY, {ctl_library.name_key(d): "Mine", "other": "x"})
+                # left alone until then: a drive can be away
+                old, = ctl_library.with_manual([])
+                self.assertEqual((old.folder, old.api, prefs.get(ctl_library.MANUAL_KEY)), (d, "DX12", [str(d)]))
+                dlssupdate.set_held(old, True)
+                picture = covers.dir_of(old) / "user-cover.png"
+                picture.parent.mkdir(parents=True)
+                picture.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(64))
+                found = games.picked(d)
+                ctl_library._by_own_folders(d, found)
+                a, b = found
+                self.assertEqual((a.name, a.folder, b.name), ("Alpha", d / "Alpha", "Beta"))
+                self.assertFalse(ctl_library.added(d))
+                self.assertEqual((a.api, games.api_override(b.folder), games.api_override(d)), ("DX12", "", ""))
+                self.assertEqual(prefs.get(ctl_library.NAMES_KEY),
+                                 {ctl_library.name_key(a.folder): "Mine", "other": "x"})
+                self.assertEqual([dlssupdate.held(g) for g in (a, b, old)], [True, False, False])
+                self.assertEqual((list(covers.user(a)), covers.user(b)), (["cover"], {}))
+
+    def test_an_entry_that_stands_for_something_else_is_not_split(self):
+        d = self.folder("Zeta/Zeta.exe", "Epic Games/Gamma/Gamma-Win64-Shipping.exe")
         prefs.set_(ctl_library.MANUAL_KEY, [str(d)])
-        games.set_api_override(d, "DX12")
-        prefs.set_(ctl_library.NAMES_KEY, {ctl_library.name_key(d): "Mine", "other": "x"})
-        dlssupdate.set_held(old, True)
-        picture = covers.dir_of(old) / "user-cover.png"
-        picture.parent.mkdir(parents=True)
-        picture.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(64))
-        for again in range(2):
-            got = {g.name: g for g in ctl_library.with_manual([])}
-            self.assertEqual({n: g.folder for n, g in got.items()}, {"Alpha": listed, "Beta": d / "Beta"})
-            self.assertEqual({Path(f) for f in prefs.get(ctl_library.MANUAL_KEY)}, {listed, d / "Beta"})
-        a, b = got["Alpha"], got["Beta"]
-        self.assertEqual((a.api, games.api_override(b.folder), games.api_override(d)), ("DX12", "", ""))
-        self.assertEqual(prefs.get(ctl_library.NAMES_KEY), {ctl_library.name_key(listed): "Mine", "other": "x"})
-        self.assertEqual([dlssupdate.held(g) for g in (a, b, old)], [True, False, False])
-        self.assertEqual((list(covers.user(a)), covers.user(b)), (["cover"], {}))
+        games.set_api_override(d, "DX9")
+        found = games.picked(d)
+        self.assertEqual([g.name for g in found], ["Zeta"])
+        ctl_library._by_own_folders(d, found)
+        self.assertEqual((ctl_library.added(d), games.api_override(d), games.api_override(found[0].folder)),
+                         (True, "DX9", ""))
 
     def test_a_game_removed_from_beside_such_a_game_stays_removed(self):
         d = self.folder("Ice.exe", "ice.dll", "ModManager/ModManager.exe", "WorldBuilder/WorldBuilder.exe")
         prefs.set_(ctl_library.MANUAL_KEY, [str(d), str(d / "WorldBuilder")])
         self.assertEqual([g.name for g in ctl_library.with_manual([])], ["Ice", "WorldBuilder"])
 
-    def test_what_the_scan_lists_is_not_added_twice(self):
-        d = self.folder("Alpha/Alpha.exe", "Beta/Beta.exe")
-        prefs.set_(ctl_library.MANUAL_KEY, [str(d)])
-        a = games.enrich(games.Game("Alpha", d / "Alpha", source="Folder"))
-        self.assertEqual([(g.name, g.source) for g in ctl_library.with_manual([a])],
-                         [("Alpha", "Folder"), ("Beta", "Manual")])
-
     def test_a_game_s_own_folder_wins_over_the_one_it_is_kept_in(self):
         d = self.folder("Beta/Beta.exe")
         shelf, own = games.manual(d), games.manual(d / "Beta")
-        games.set_api_override(d, "DX9")
         for both in ([shelf, own], [own, shelf]):
             self.assertEqual(games.same_exe_once(both), [own])
+        # ... unless something was chosen for that
+        games.set_api_override(d, "DX9")
+        self.assertEqual(games.same_exe_once([own, shelf]), [shelf])
 
     def test_a_folder_named_gog_games_is_still_listed(self):
         """Games moved from another PC are in no registry; hiding the folder

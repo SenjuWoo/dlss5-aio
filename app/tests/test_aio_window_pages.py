@@ -623,6 +623,29 @@ class Pages(unittest.TestCase):
         self.assertNotIn(str(bay.folder), a.hidden())
         self.assertEqual({Path(f) for f in prefs.get(ctl_library.MANUAL_KEY)}, {ice.folder, bay.folder})
 
+    def test_the_card_of_a_split_folder_gives_way_to_its_games(self):
+        a, before = self.app, list(self.app.all_games)
+
+        def back():
+            a.all_games = before
+            prefs.set_(ctl_library.MANUAL_KEY, [])
+            a._names_cache = None
+            a.refresh("library")
+        self.addCleanup(back)
+        shelf = Path("C:/Games")
+        ice, bay = (replace(before[0], name=x, folder=shelf / x, exe=shelf / x / f"{x}.exe", source="Manual")
+                    for x in ("Black Ice", "Bayonetta"))
+        for split in (False, True):
+            card, known = replace(ice, folder=shelf), replace(bay, source="Folder", api="?")
+            a.all_games = [card, known, *before]
+            prefs.set_(ctl_library.MANUAL_KEY, [] if split else [str(shelf)])
+            with patch.object(library, "save"), patch.object(a, "_read_rows"):
+                a._on_picked((str(shelf), [ice, bay]))
+            self.assertEqual([g.folder for g in a.all_games if shelf in (g.folder, g.folder.parent)],
+                             [ice.folder, bay.folder] if split else [shelf, bay.folder])
+            # read with what was chosen for the card
+            self.assertEqual((known.api, known.source), (bay.api, "Folder"))
+
     def test_two_that_show_one_program_when_read_again_are_one_card(self):
         a, before = self.app, list(self.app.all_games)
         self.addCleanup(lambda: (setattr(a, "all_games", before), a.refresh("library")))

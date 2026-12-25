@@ -50,6 +50,13 @@ def remember_manual(folder) -> None:
         prefs.set_(MANUAL_KEY, have + [str(folder)])
 
 
+def added(folder) -> bool:
+    """Is this folder one the person added?"""
+    v = prefs.get(MANUAL_KEY, [])
+    return str(folder).lower() in {str(Path(f)).lower() for f in (v if isinstance(v, list) else [])
+                                   if isinstance(f, str)}
+
+
 def forget_manual(folder) -> None:
     key = str(folder).lower()
     v = prefs.get(MANUAL_KEY, [])
@@ -104,51 +111,49 @@ def with_manual(gs: list) -> list:
         if str(p).lower() in have or not p.is_dir():
             continue
         try:
-            found = [g for g in games.picked(p) if g.exe]
-            # a game's own folder that is called "Games": what is beside it
-            # has an entry of its own, or was removed
-            own = [g for g in found if g.folder == p]
-            if found and not own:
-                found = _by_own_folders(p, [g for g in found if str(g.folder).lower() not in have])
+            # what is beside a game whose own folder is called "Games" has an
+            # entry of its own, or was removed
+            g = (next((g for g in games.picked(p) if g.folder == p), None) if games.is_shelf(p) else None
+                 ) or games.manual(p)
         except Exception:
             log.exception(f"reading the added folder {p}")
             continue
-        for g in own or found:
+        if g.exe:
             # after the scanned ones: a store's entry for the same exe wins
             # the one-entry-per-exe merge
             out.append(g)
-            have.add(str(g.folder).lower())
+            have.add(str(p).lower())
     return out
 
 
-def _by_own_folders(shelf: Path, found: list) -> list:
-    """Before 3.0 a folder of games was added as one game: the first program
-    found in it. From now on each game is remembered by its own folder, and
-    what was chosen for that entry stays with the game it stood for."""
-    first = games.manual(shelf)
-    for g in found:
-        remember_manual(g.folder)
-    g = next((g for g in found if g.exe == first.exe), None)
-    if g is not None:
-        for chosen, choose in ((games.api_override, games.set_api_override),
-                               (games.bitness_override, games.set_bitness_override)):
-            if chosen(shelf) and not chosen(g.folder):
-                choose(g.folder, chosen(shelf))
-            choose(shelf, None)
-        names = prefs.get(NAMES_KEY)
-        if isinstance(names, dict) and name_key(shelf) in names:
-            names = {name_key(g.folder): names[name_key(shelf)], **names}
-            del names[name_key(shelf)]
-            prefs.set_(NAMES_KEY, names)
-        if dlssupdate.held(first):
-            dlssupdate.set_held(g, True)
-            dlssupdate.set_held(first, False)
-        for kind, picture in covers.user(first).items():
-            if kind not in covers.user(g):
-                covers.set_user(g, kind, picture)
-        games.enrich(g)
+def _by_own_folders(shelf: Path, found: list) -> None:
+    """Before 3.0 a folder of games was listed as one game, the first program
+    found in it. Added again, it is remembered by its games, and what was
+    chosen for that entry goes to the game it stood for. Worker thread only."""
+    if any(g.folder == shelf for g in found) or not added(shelf):
+        return
+    old = games.manual(shelf)
+    g = next((g for g in found if old.exe and g.folder in old.exe.parents), None)
+    if g is None:
+        return                  # it stands for something that was not found now
+    for chosen, choose in ((games.api_override, games.set_api_override),
+                           (games.bitness_override, games.set_bitness_override)):
+        if chosen(shelf) and not chosen(g.folder):
+            choose(g.folder, chosen(shelf))
+        choose(shelf, None)
+    names = prefs.get(NAMES_KEY)
+    if isinstance(names, dict) and name_key(shelf) in names:
+        names = {name_key(g.folder): names[name_key(shelf)], **names}
+        del names[name_key(shelf)]
+        prefs.set_(NAMES_KEY, names)
+    if dlssupdate.held(old):
+        dlssupdate.set_held(g, True)
+        dlssupdate.set_held(old, False)
+    for kind, picture in covers.user(old).items():
+        if kind not in covers.user(g):
+            covers.set_user(g, kind, picture)
+    games.enrich(g)
     forget_manual(shelf)
-    return found
 
 
 class LibraryControl:
@@ -917,7 +922,6 @@ class LibraryControl:
         except Exception:
             log.exception("merging games two stores report")
         self.all_games = allg
-        self._names_cache = None        # see _by_own_folders
         self._rows = dict(rows)
         art.forget()
         n = len([g for g in allg if g.exe])
@@ -1095,11 +1099,13 @@ class LibraryControl:
         self._side_line(i18n.t("status.reading_folder", folder=Path(d).name or d))
 
         def work():
+            found = None
             try:
-                self.q.put(("picked", (d, games.picked(Path(d)))))
+                found = games.picked(Path(d))
+                _by_own_folders(Path(d), found)
             except Exception as e:
                 log.exception("reading the picked folder", e)
-                self.q.put(("picked", (d, None)))
+            self.q.put(("picked", (d, found)))
         threading.Thread(target=work, daemon=True).start()
 
     def _on_picked(self, payload) -> None:
@@ -1111,6 +1117,7 @@ class LibraryControl:
         if not found:
             self.shell.error(i18n.t("add.no_exe"), i18n.t("add.no_exe_text", folder=d))
             return
+        self._drop_split(Path(d), found)
         if len(found) > 1:
             self._add_several(found)
             return
@@ -1126,6 +1133,20 @@ class LibraryControl:
             return
         self._add_games([g])
         self.open_game(g)
+
+    def _drop_split(self, shelf: Path, found: list) -> None:
+        """The card _by_own_folders split: its games are listed instead."""
+        self._names_cache = None
+        for x in [x for x in self.all_games if x.source == "Manual" and x.folder == shelf and not added(shelf)]:
+            if x.exe and any(g.folder != shelf and g.folder in x.exe.parents for g in found):
+                self.all_games.remove(x)
+                self.forget_row(x)
+        # one that is listed already may have a choice now that was made there
+        for g in found:
+            x = next((x for x in self.all_games if x.folder == g.folder and x.exe == g.exe), None)
+            if x is not None and (x.api, x.bitness) != (g.api, g.bitness):
+                x.api, x.api_why, x.api_detected, x.bitness = g.api, g.api_why, g.api_detected, g.bitness
+                self.forget_row(x)
 
     def _listed(self, g):
         """A game the scan already found, under a name the person did not
