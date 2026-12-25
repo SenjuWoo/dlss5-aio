@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.0.0 - 2026-12-24
+## 3.0.0 - 2026-12-25
 The app now covers everything around DLSS in a game, not only its files, and every change it makes is written down and can be taken back from one place.
 
 **New**

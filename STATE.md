@@ -38,4 +38,4 @@ What is true now, for whoever works here next. History is in `CHANGELOG.md` and 
 
 ## Status
 
-3.0.0 is complete on `upgrade-3.0` and not released yet. Open: the final independent check, the release build, merge, tag.
+3.0.0 is the current version, tag `v3.0.0` on `main`. Not tried: installing into real games and playing them, the administrator prompt for NVIDIA's on-screen label, a second monitor with another scaling, a touchpad, Battle.net on a PC that has it, translations read by native speakers.
