@@ -777,8 +777,10 @@ class LibraryControl:
         self.refresh("library", soft=True)
 
     # ------------------------------------------------------------ the saved library
-    def remember_library(self) -> None:
-        if self.have_library() and (self._rows or self._recheck or not library.FILE.is_file()):
+    def remember_library(self, no_rows: bool = False) -> None:
+        """Without a row nothing is written over a saved library, unless
+        `no_rows` says that one has to go."""
+        if self.have_library() and (self._rows or self._recheck or no_rows or not library.FILE.is_file()):
             library.save(self.all_games, self._rows, update.VERSION, self._sm(), frozenset(self._recheck))
 
     def load_cached(self) -> bool:
@@ -1154,7 +1156,7 @@ class LibraryControl:
         for x, now in read:
             self.forget_row(x)
             vars(x).update(vars(now))
-        self.remember_library()
+        self.remember_library(no_rows=True)
 
     def _listed(self, g):
         """A game the scan already found, under a name the person did not

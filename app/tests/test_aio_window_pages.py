@@ -642,17 +642,20 @@ class Pages(unittest.TestCase):
                 # listed by the scan, with a program the person chose
                 known = replace(bay, source="Folder", exe=bay.folder / "BayonettaDX.exe", api="?")
                 a.all_games = [replace(bay if split else ice, folder=shelf), known, *before]
-                a._rows[(str(known.folder), str(known.exe))] = next(r for r in a._rows.values() if r)
-                with patch.object(library, "save") as save, patch.object(a, "_read_rows"):
+                # the only row there is: without one the library was not saved
+                rows = {(str(known.folder), str(known.exe)): next(r for r in a._rows.values() if r)}
+                with patch.object(library, "save") as save, patch.object(a, "_read_rows"), \
+                        patch.object(a, "_rows", rows), patch.object(a, "_add_several"), \
+                        patch.object(library, "FILE", Path(__file__)):
                     a._on_picked((str(shelf), [ice, bay], [(known, replace(known, api="DX9"))] if split else None))
                 self.assertEqual([g.folder for g in a.all_games if shelf in (g.folder, g.folder.parent)],
-                                 [ice.folder, bay.folder] if split else [shelf, bay.folder])
+                                 [bay.folder] if split else [shelf, bay.folder])
                 # what was chosen for the card is there before a page reads it
                 self.assertIn(known, a.all_games)
                 self.assertEqual((known.api, known.source), ("DX9" if split else "?", "Folder"))
-                self.assertEqual((str(known.folder), str(known.exe)) in a._rows, not split)
-                if split:
-                    self.assertNotIn(shelf, [g.folder for g in save.call_args.args[0]])
+                self.assertEqual(bool(rows), not split)
+                self.assertEqual([shelf in [g.folder for g in c.args[0]] for c in save.call_args_list],
+                                 [False] if split else [])
 
     def test_a_folder_added_again_gives_its_choices_to_the_game_on_its_card(self):
         """The whole way, with real files: the dialog, the reading, the cards."""
