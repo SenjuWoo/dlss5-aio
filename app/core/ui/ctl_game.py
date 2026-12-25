@@ -1015,10 +1015,12 @@ class GameControl:
             return True
         if route != dlss.FEEDER:
             return False
+        # a route that is not the one shown was installed with its own settings
+        s = self.settings if route == self.route else (getattr(self, "entry", {}) or {}).get("manifest") or {}
         # the helper mode runs at 100% (DLSS5-Feeder's own notes)
-        if self.settings.get("feed_helper"):
+        if s.get("feed_helper"):
             return False
-        return bool(g and g.bitness == 64 and g.api == "DX11" and not self.settings.get("dxvk"))
+        return bool(g and g.bitness == 64 and g.api == "DX11" and not s.get("dxvk"))
 
     def shown_setting(self, key: str) -> bool:
         """Is this setting on the page for the route? The one rule the page,
@@ -3029,7 +3031,8 @@ class GameControl:
         v = self.settings.get("workres", 100)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return False
-        return v > self.WORK_TRY and self.work_applies(self._installed_route())
+        # the value on the page is the installed one only while that route is shown
+        return self.route == self._installed_route() and v > self.WORK_TRY and self.work_applies()
 
     def try_work_area(self) -> None:
         if not self.work_area_offer():
@@ -3079,12 +3082,16 @@ class GameControl:
     def share_offer(self) -> bool:
         """'share result': never for an install with the neural pass off
         ("test without DLSS 5") - that session is not a result of the route -
-        nor before the game was started: that was shared as "did not work"."""
-        if getattr(self._last_diag, "never_ran", False) and self._last_crash is None:
+        nor before the game was started or the install finished: that was
+        shared as "did not work". With OptiScaler's log off nobody knows
+        whether it was started, and the person is asked."""
+        d = self._last_diag
+        if (getattr(d, "never_ran", False)
+                and not str(getattr(d, "verdict", "")).startswith("OptiScaler's log is off")):
             return False
         e = getattr(self, "entry", {}) or {}
         man = e.get("manifest")
-        return not ((isinstance(man, dict) and man.get("nr_off"))
+        return not ((isinstance(man, dict) and (man.get("nr_off") or man.get("complete") is False))
                     or getattr(e.get("installed_opt"), "nr_off", False) is True)
 
     def share_result(self) -> None:
@@ -3157,7 +3164,8 @@ class GameControl:
                               i18n.t("btn.open_it"), i18n.t("btn.cancel")):
             return
         try:
-            webbrowser.open(community.issue_url(rec, str(getattr(rep, "verdict", "")), found))
+            webbrowser.open(community.issue_url(rec, str(getattr(rep, "verdict", "")), found,
+                                                community.builds_in(man)))
         except Exception as e:
             self.write(f"[fail] could not open the browser ({e})", "err")
 
@@ -3979,7 +3987,7 @@ def share_words(rec: dict, route: str, worked: bool, said_by: str, found=()) -> 
     else:
         details = t("share.details", worked=outcome)
     if found:
-        details = t("share.found", details=details, found="; ".join(found))
+        details = t("share.found", details=details, found="; ".join(x.rstrip(".") for x in found))
     if rec.get("up"):
         details = t("share.ships", details=details)
     chosen = rec.get("set")

@@ -1185,13 +1185,18 @@ def _analyse_standalone(rep: Report, since: float, reshade_ran: bool,
     failed = re.findall(r"standalone pipeline FAILED at ([^\n]+)", text)
     contract = re.findall(r"standalone contract ready: ([^\n]+)", text)
     frames = re.findall(r"on-present frame (\d+):", text)
+    if failed and text.rfind("on-present frame ") > text.rfind("standalone pipeline FAILED at "):
+        rep.add(WARN, f"The pipeline failed at {failed[-1].strip()[:160]}, and came back.",
+                "A resolution change does that. Frames went through again after it.")
+        failed = []
     if failed:
         rep.add(BAD, f"The pipeline failed at {failed[-1].strip()[:160]}.",
                 "The add-on says which stage died; the usual ones are a "
                 "nvngx_dlssnr build that does not match the card and a "
                 "resolution change while it was running. Restart the game "
                 "with the resolution set before loading gameplay.")
-        rep.verdict = "The add-on's pipeline failed - see the stage it names."
+        rep.verdict = ("Neural rendering ran, then the add-on's pipeline failed - see the stage it names."
+                       if frames else "The add-on's pipeline failed - see the stage it names.")
     elif frames:
         rep.add(OK, f"Frames are going through the pipeline ({len(frames)} "
                     f"logged, last was frame {frames[-1]}).")

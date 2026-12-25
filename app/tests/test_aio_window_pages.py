@@ -582,7 +582,7 @@ class Pages(unittest.TestCase):
         new = [replace(before[0], name=x, folder=Path(f"C:/Games/{x}"), exe=Path(f"C:/Games/{x}/{x}.exe"),
                        source="Manual") for x in ("Black Ice", "Bayonetta")]
         a.set_hidden(before[1], True)
-        with patch.object(ctl_library, "remember_manual") as remember, patch.object(a, "remember_library"), \
+        with patch.object(ctl_library, "remember_manual") as remember, patch.object(a, "remember_library") as saved, \
                 patch.object(a, "_read_rows") as read:
             a._on_picked(("C:/Games", [*new, replace(before[1]), before[2]]))
             self.pump(0.05)
@@ -591,6 +591,7 @@ class Pages(unittest.TestCase):
             self.assertEqual(a.all_games, new + before)
             self.assertNotIn(str(before[1].folder), a.hidden())
             self.assertEqual(self.shell.page.name, "library")
+            saved.assert_called_once()       # before the rows, which can take a while
             for code in i18n.LANGS:
                 a.set_language(code)
                 self.assertEqual(self.shell.status_text, tn("status.added_n", 2))
@@ -601,6 +602,23 @@ class Pages(unittest.TestCase):
                 a._on_picked(("C:/Games", [replace(new[0], exe=None)]))
                 a._on_picked(("C:/Games", None))
             self.assertEqual(error.call_count, 2)
+
+    def test_a_game_listed_by_the_folder_it_is_kept_in_is_remembered_by_its_own(self):
+        a, before = self.app, list(self.app.all_games)
+        self.addCleanup(lambda: (a.all_games.__setitem__(slice(None), before), prefs.set_("hidden_games", []),
+                                 prefs.set_(ctl_library.MANUAL_KEY, []), setattr(a, "_hidden_cache", None),
+                                 a.refresh("library")))
+        ice, bay = (replace(before[0], name=x, folder=Path(f"C:/Games/{x}"), exe=Path(f"C:/Games/{x}/{x}.exe"),
+                            source="Manual") for x in ("Black Ice", "Bayonetta"))
+        a.all_games.insert(0, replace(ice, folder=Path("C:/Games")))
+        prefs.set_(ctl_library.MANUAL_KEY, [str(Path("C:/Games"))])
+        # hidden, and out of the list since its drive was away
+        prefs.set_("hidden_games", [str(bay.folder)])
+        a._hidden_cache = None
+        with patch.object(a, "remember_library"), patch.object(a, "_read_rows"):
+            a._on_picked(("C:/Games", [ice, bay]))
+        self.assertEqual({Path(f) for f in prefs.get(ctl_library.MANUAL_KEY, [])}, {ice.folder, bay.folder})
+        self.assertNotIn(str(bay.folder), a.hidden())
 
     def test_the_history_and_my_pc_are_in_the_window_s_language(self):
         a = self.app

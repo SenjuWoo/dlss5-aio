@@ -43,10 +43,10 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - ELDEN RING and NIGHTREIGN say before an installation what Easy Anti-Cheat means for it and how to start the game offline (#6).
 
 **did it work? and shared results**
-- After "The add-on's pipeline failed" and other failures the app did not count as one, the next route is now offered (#9).
+- After "The add-on's pipeline failed" and other failures the app did not count as one, the next route is now offered (#9). When frames had been drawn before it, the app says so and asks you.
 - A shared result that did not work also says what the check found: the step that failed, or the file Windows saw crashing (#9). The question before it opens shows the same words.
 - A shared result, the measurement and the work area belong to the route that was played, also when another one is selected on the page by then (#6).
-- **share result** no longer appears before the game was started.
+- **share the result** no longer appears before the game was started, or after an installation that did not finish.
 
 **Faster**
 - A scan reads several games at a time and each folder once; the watcher in the tray uses a fraction of the processor time it did; the library and the DLSS files page only draw what is on screen, so 400 games open as fast as 40.

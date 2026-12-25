@@ -870,10 +870,10 @@ GENERIC_DIRS = {"bin", "bin64", "binaries", "win64", "win32", "x64", "x86",
 # about a game below it.
 GAME_FOLDERS = ("Games", "Game", "Oyunlar", "Juegos", "Spiele", "Jeux", "Giochi",
                 "My Games", "PC Games", "Installed Games")
-STORE_FOLDERS = ("steamlibrary", "steamapps", "epic games", "gog galaxy", "gog games", "ea games",
+STORE_FOLDERS = ("steamlibrary", "steamapps", "epic games", "gog galaxy", "ea games",
                  "ubisoft", "xboxgames", "amazon games", "battle.net", "common",
                  "riot games", "rockstar games")
-_SHELVES = {n.lower() for n in GAME_FOLDERS} | set(STORE_FOLDERS)
+_SHELVES = {n.lower() for n in GAME_FOLDERS} | set(STORE_FOLDERS) | {"gog games"}
 # ...and Unreal's own folder, beside the one named after the game
 _NAMELESS = _SHELVES | GENERIC_DIRS | {"engine"}
 _BUILD_NAME = re.compile(r"(-win(64|32|gdk))?-shipping$", re.I)
@@ -893,6 +893,8 @@ def title_of(folder: Path, exe: Path | None) -> str:
     to the game's own folder around it (ELDEN RING/Game), to the first one
     below it on the way to the program, then to the program: a shared result
     arrived titled "games" (dlss5-aio#5)."""
+    if folder.name.lower() == "content" and folder.parent.parent.name.lower() == "xboxgames":
+        return folder.parent.name
     top = next((p for p in (folder, *folder.parents) if p.name and p.name.lower() not in GENERIC_DIRS), folder)
     if exe is None or top.name and top.name.lower() not in _SHELVES:
         return top.name or str(folder)
@@ -1193,6 +1195,9 @@ def enrich(g: Game, chosen: bool = False) -> Game:
     g.error = g.exe_warning = ""
     g.bitness = None
     g.api, g.api_why, g.api_detected = "?", "", ""
+    # a title taken from the folder or a program in it follows the program
+    ours = {g.folder.name, display_name(g.folder), str(g.folder),
+            *(title_of(g.folder, x) for x in (g.exe, *g.candidates))}
     try:
         there = g.exe if g.exe is not None and g.exe.is_file() else None
         if again or there is None or not g.candidates:
@@ -1236,8 +1241,7 @@ def enrich(g: Game, chosen: bool = False) -> Game:
                 g.emu = prof
                 if g.source == "Manual":
                     g.name = f"{prof.name} ({prof.system})"
-        if g.emu is None and g.source in ("Manual", "Folder") and g.name in (
-                g.folder.name, display_name(g.folder), str(g.folder)):
+        if g.emu is None and g.source in ("Manual", "Folder") and g.name in ours:
             g.name = title_of(g.folder, g.exe)
         if not forced:
             g.api, g.api_why = emu_api(g, g.api, g.api_why)
@@ -1486,27 +1490,49 @@ def same_exe_once(games: list) -> list:
     return out
 
 
+# where a store's folder keeps its games
+_KEPT_IN = {"steamlibrary": "steamapps/common", "steamapps": "common", "gog galaxy": "Games"}
+
+
+def _kept_games(shelf: Path, depth: int = 0) -> list[Game]:
+    """The games in a folder games are kept in; [] when it is one game's own
+    folder that merely has such a name."""
+    shelf = next((shelf / sub for name, sub in _KEPT_IN.items()
+                  if shelf.name.lower() == name and _isdir(shelf / sub)), shelf)
+    try:
+        inside = sorted(shelf.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+    below = [p for p in inside if p.name[:1] not in ".$" and _isdir(p)]
+    # a program with its libraries beside it is a game; one alone is a tool
+    if (any(p.suffix.lower() == ".dll" for p in inside)
+            and any(p.suffix.lower() == ".exe" and pe.looks_like_game(p) for p in inside)
+            or any(p.name.lower() in GENERIC_DIRS | {"engine"} and pe.find_game_exes(p) for p in below)):
+        return []
+    shelves = [p for p in below if p.name.lower() in _SHELVES - {"game"}] if depth < 2 else []
+    own = [p for p in below if p not in shelves and p.name.lower() not in (
+        *STORE_FOLDERS, *pe._PRUNE_DIRS, *XBOX_NOT_GAMES, "launcher")]
+    if shelf.name.lower() == "xboxgames":
+        own = [p / "Content" if _isdir(p / "Content") else p for p in own]
+    from concurrent.futures import ThreadPoolExecutor
+    with foldertree.shared(), ThreadPoolExecutor(workers([Game(name="", folder=shelf)])) as pool:
+        found = [g for g in pool.map(manual, own)
+                 if g.exe and not is_non_game(g) and (g.installed or pe.looks_like_game(g.exe))]
+    # a store lists its own games; they are read here only when nothing else is in it
+    for p in shelves:
+        if p.name.lower() not in STORE_FOLDERS:
+            found += _kept_games(p, depth + 1)
+    if not found:
+        found = [g for p in shelves if p.name.lower() in STORE_FOLDERS for g in _kept_games(p, depth + 1)]
+    return same_exe_once(found)
+
+
 def picked(path: Path) -> list[Game]:
     """What is in the folder the person chose: the game - or every game, when
     it is a folder games are kept in. Read as one game, the first program
     found anywhere below it stood for all of them."""
     path = Path(path)
-    if path.name.lower() in _SHELVES - {"game"}:
-        try:
-            inside = sorted(path.iterdir(), key=lambda p: p.name.lower())
-            below = [p for p in inside if p.name[:1] not in ".$" and _isdir(p)]
-            whole = (any(p.name.lower() in GENERIC_DIRS | {"engine"} for p in below)
-                     or any(p.suffix.lower() == ".exe" and pe.looks_like_game(p) for p in inside))
-        except OSError:
-            below, whole = [], True
-        if not whole and len(below) > 1:
-            from concurrent.futures import ThreadPoolExecutor
-            with foldertree.shared(), ThreadPoolExecutor(workers([Game(name="", folder=path)])) as pool:
-                found = list(pool.map(manual, [p for p in below if p.name.lower() not in STORE_FOLDERS]))
-            found = same_exe_once([g for g in found if g.exe and not is_non_game(g)])
-            if len(found) > 1:
-                return found
-    return [manual(path)]
+    return (_kept_games(path) if path.name.lower() in _SHELVES - {"game"} else []) or [manual(path)]
 
 
 def manual(path: Path) -> Game:

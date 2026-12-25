@@ -530,6 +530,8 @@
   "verdict.never_started": "El juego nunca arrancó con esta instalación - mira abajo qué quitar primero.",
   "verdict.windows_fault": "Windows registró un fallo del juego - mira abajo qué quitar primero.",
   "verdict.nr_then_closed": "El renderizado neuronal funcionó y luego el juego se cerró solo - mira abajo qué quitar primero.",
+  "verdict.pipeline_failed": "El proceso del add-on falló: mira la etapa que indica.",
+  "verdict.nr_then_pipeline": "El renderizado neuronal funcionó y luego falló el proceso del add-on: mira la etapa que indica.",
   "verdict.feed_crashed": "El feed falló tras iniciarse - un error del feeder; prueba otra versión del feeder.",
   "verdict.out_of_memory": "El juego se quedó sin memoria - baja la calidad de las texturas y el antialiasing, y vuelve a iniciarlo.",
   "verdict.feed_stopped": "Arrancó y luego el feed se detuvo - mira abajo por qué.",

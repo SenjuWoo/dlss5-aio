@@ -4,14 +4,19 @@ them."""
 from __future__ import annotations
 
 import ast
+import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1]
+os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 sys.path.insert(0, str(APP))
 
-from core import verdicts  # noqa: E402
+from core import diagnose, verdicts  # noqa: E402
 
 PRINTED_BY = [*sorted((APP / "core" / "diagnose").glob("*.py")), APP / "core" / "ui" / "ctl_game.py"]
 
@@ -70,23 +75,76 @@ class EveryVerdict(unittest.TestCase):
         self.assertEqual(lost, [])
 
     def test_a_failed_route_leads_to_the_next(self):
-        for start in ("The add-on's pipeline failed", "The game is on Vulkan; the optiscaler route",
-                      "DLSS never started.", "DLSSNR-AMD crashed the game"):
+        for start in ("The add-on's pipeline failed", "DLSS never started.", "DLSSNR-AMD crashed the game"):
             self.assertTrue(verdicts.route_failed(self.of(start)), start)
         # what stays the same on every route offers none
         for start in ("Neural rendering never ran - the game's own upscaler", "No NGX core in the driver",
                       "The neural pass cannot compile", "Frames flow, but neural rendering is silently",
                       "Loaded, but switched off", "This game has DLSS 5 built in and a mod",
-                      "The add-on loaded but is missing a runtime file", "The uninstall left files behind"):
+                      "The add-on loaded but is missing a runtime file", "The uninstall left files behind",
+                      "The game is on Vulkan; the optiscaler route", "The swapped Remix runtime",
+                      "Neural rendering ran, then the add-on's pipeline failed"):
             self.assertFalse(verdicts.route_failed(self.of(start)), start)
+        # a game that was not started is not a failed route
+        text = "Nothing to read yet - start the game once, then ask again."
+        self.assertIn(text, self.printed)
+        self.assertEqual((verdicts.route_failed(text), verdicts.outcome(text)), (False, None))
+
+    def test_what_stays_beside_every_route_is_not_the_route_s_fault(self):
+        failed = self.of("The add-on's pipeline failed")
+        for behind in self.BEHIND[:3]:
+            text, = (x for x in self.printed if x.startswith(behind))
+            self.assertFalse(verdicts.route_failed(text.replace("{}", failed, 1)), text)
 
     def test_what_is_no_answer_is_asked_of_the_person(self):
         for start in ("The game is on Vulkan; the optiscaler route", "The uninstall left files behind",
                       "Neural rendering ran, then the add-on stopped at a device re-creation",
+                      "Neural rendering ran, then the add-on's pipeline failed", "The swapped Remix runtime",
                       "CheekyFoveatedDLSS attached and a DLSS frame failed", "OptiScaler's log is off",
                       "Set up, no frame through yet", "Started since the install"):
             self.assertIsNone(verdicts.outcome(self.of(start)), start)
         self.assertEqual(verdicts.outcome(self.of("The add-on's pipeline failed")), "failed")
+        never = self.of("DLSSNR-AMD's {} never loaded")
+        # the plugin loads only with the game's upscaler on; the add-on always
+        self.assertEqual([verdicts.outcome(never.replace("{}", x)) for x in ("OptiScaler plugin", "ReShade add-on")],
+                         [None, "failed"])
+
+
+class StandaloneLog(unittest.TestCase):
+    """A pipeline that failed before, after or between frames."""
+    ATTACH = "Standalone DLSS-NR + SR 2.2.4 attached; requested profile=Auto model=1 NR=on\n"
+    FRAME = "on-present frame {}: NR=Success passes=1\n"
+    FAILED = "standalone pipeline FAILED at DLSS SR feature creation: 0xBAD00010\n"
+
+    def read(self, *lines: str):
+        with tempfile.TemporaryDirectory(prefix="aio_verdict_") as tmp:
+            d = Path(tmp, "Game")
+            d.mkdir()
+            (d / "dlss5-autopilot.json").write_text(json.dumps({
+                "version": 1, "complete": True, "exe": "Game.exe", "bitness": 64, "api": "DX11", "proxy": "dxgi.dll",
+                "path": "standalone", "files": ["dxgi.dll", "standalone-dlssnr.addon64", "nvngx.dll"]}), encoding="utf8")
+            for name in ("Game.exe", "dxgi.dll", "standalone-dlssnr.addon64", "nvngx.dll"):
+                (d / name).write_bytes(b"MZ")
+            (d / "ReShade.log").write_text('INFO | Registered add-on "Standalone DLSS-NR + SR 2.2.4" v2.2.4.0\n',
+                                           encoding="utf8")
+            log = Path(tmp, "standalone-dlssnr.log")
+            log.write_text(self.ATTACH + "standalone contract ready: NR=on at 1920x1080\n" + "".join(lines),
+                           encoding="utf8")
+            with patch.object(diagnose.model, "STANDALONE_LOG", log):
+                return diagnose.analyse(d)
+
+    def test_the_order_of_frames_and_failure_is_read(self):
+        frames = self.FRAME.format(1) + self.FRAME.format(72000)
+        rep = self.read(self.FAILED)
+        self.assertEqual(rep.verdict, "The add-on's pipeline failed - see the stage it names.")
+        self.assertIn("The pipeline failed at DLSS SR feature creation: 0xBAD00010.", [f.title for f in rep.findings])
+        rep = self.read(frames, self.FAILED)
+        self.assertEqual(rep.verdict, "Neural rendering ran, then the add-on's pipeline failed - see the stage it names.")
+        rep = self.read(self.FAILED, frames)
+        self.assertEqual(rep.verdict, "Working.")
+        self.assertIn("The pipeline failed at DLSS SR feature creation: 0xBAD00010, and came back.",
+                      [f.title for f in rep.findings])
+        self.assertEqual(self.read(frames).verdict, "Working.")
 
 
 if __name__ == "__main__":

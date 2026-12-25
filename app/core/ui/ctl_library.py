@@ -1079,6 +1079,7 @@ class LibraryControl:
         g = found[0]
         same = self._listed(g)
         if same is not None:
+            self._by_its_own_folder(g, same)
             if str(same.folder) in self.hidden():
                 self.set_hidden(same, False)
             self.query = ""
@@ -1096,6 +1097,18 @@ class LibraryControl:
         return next((x for x in self.all_games if getattr(x, "exe", None)
                      and (x.exe == g.exe or x.folder == g.folder)), None)
 
+    @staticmethod
+    def _by_its_own_folder(g, listed) -> None:
+        """A game listed through the folder it is kept in is remembered by its
+        own from now on: the next full scan would read that folder as one
+        game, and that can be another one by then."""
+        if listed.source == "Manual" and listed.folder in g.folder.parents:
+            try:
+                forget_manual(listed.folder)
+                remember_manual(g.folder)
+            except Exception:
+                log.exception("remembering the added folder")
+
     def _add_games(self, new: list) -> None:
         self.all_games[:0] = new
         for g in new:
@@ -1105,16 +1118,21 @@ class LibraryControl:
                 log.exception("remembering the added folder")
         self.query = ""
         self.filter = "all"
+        # before their rows are read: until then nothing is saved, and a window
+        # closed meanwhile would open again without them
+        self.remember_library()
         self._read_rows(new)
         self.vr_page.games_changed()
-        self.root.after(1, self.remember_library)
 
     def _add_several(self, found: list) -> None:
         known = [(g, self._listed(g)) for g in found]
         hidden = self.hidden()
-        back = [x for _g, x in known if x is not None and str(x.folder) in hidden]
+        back = [x or g for g, x in known if str((x or g).folder) in hidden]
         if back:
             self._hide(back, False)
+        for g, x in known:
+            if x is not None:
+                self._by_its_own_folder(g, x)
         new = [g for g, x in known if x is None]
         self._add_games(new)
         self.shell.show("library")

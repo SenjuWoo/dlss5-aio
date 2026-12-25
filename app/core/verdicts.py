@@ -95,7 +95,6 @@ CHAIN = (
         "looked like a starter (no graphics DLL loaded)",
         # 2.0.8, #577: the OptiScaler route's proxy was never loaded
         "was not loaded in it - try another 'loads as' name",
-        "Nothing to read yet - start the game once",
         " never loaded - see below",
     )),
     ("4 the game refused the hook", "upstream", (
@@ -184,6 +183,8 @@ CHAIN = (
         # four "failed" remix records (#268 #281) were this, shared as failed.
         "Inconclusive - the Remix log shows no neural frame",
         "Inconclusive - open Alt+X",
+        # no log yet is pending, not failed
+        "Nothing to read yet - start the game once", "The swapped Remix runtime is the first suspect",
         "but its own log has nothing yet - play once",
         "and nothing here has written a log - the process is protected",
         "and wrote no log - it is a protected process",
@@ -233,7 +234,6 @@ CHAIN = (
         # #420, #20: Streamline's crash handler wrote a dump on this route
         "The game crashed with OptiScaler loaded",
         "then the add-on stopped at a device re-creation",
-        "The swapped Remix runtime is the first suspect",
         "DLSSNR-AMD crashed the game",
     )),
     ("9 the model refused", "upstream", (
@@ -315,9 +315,16 @@ NOT_A_ROUTE = (
     "and wrote no log here - most likely it cannot write",
     # An old file of the game's own: taking it out is the fix on every route
     "old d3dcompiler_47.dll in the game folder",
+    # The next route goes in for the renderer on record too, and a game drawing
+    # with Vulkan loads none of it
+    "The game is on Vulkan; the optiscaler route needs",
+    # It drew before that: a changed resolution, not the route
+    "ran, then the add-on's pipeline failed",
 )
 
 _SECOND_HOOK = "another dlss hook was loaded beside ours"
+# ...and what else stays beside every route, written behind a verdict
+_STAYS = ("own nr is on as well", "take that reshade out, then install again")
 
 
 # Verdicts an older build printed and this one does not. Shared results and
@@ -365,7 +372,7 @@ def route_failed(verdict: str) -> bool:
     Not while a second DLSS hook sits beside ours: switching routes leaves
     it there, and the person is told to test without it first."""
     low = str(verdict or "").lower()
-    if _SECOND_HOOK in low or any(s.lower() in low for s in NOT_A_ROUTE):
+    if _SECOND_HOOK in low or any(s in low for s in _STAYS) or any(s.lower() in low for s in NOT_A_ROUTE):
         return False
     return stage(verdict)[0] in ROUTE_FAILED
 
@@ -400,7 +407,10 @@ UNSEEN = ("6 set up, not switched on", "7 loaded, and we cannot see",
 _ASK = ("The game is on Vulkan; the optiscaler route needs",
         "then the add-on stopped at a device re-creation",
         "attached and a DLSS frame failed",
-        "The uninstall left files behind")
+        "ran, then the add-on's pipeline failed",
+        "The uninstall left files behind",
+        # that plugin loads only with the game's own upscaler on
+        "DLSSNR-AMD's OptiScaler plugin never loaded")
 _PERSON_SAID_FAILED = (
     "Neural rendering ran, then the game closed itself",
     "this time the game never started - see below",

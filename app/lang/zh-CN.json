@@ -530,6 +530,8 @@
   "verdict.never_started": "装上之后游戏从未启动 - 请看下方应先移除什么。",
   "verdict.windows_fault": "Windows 记录到游戏出错 - 请看下方应先移除什么。",
   "verdict.nr_then_closed": "神经渲染运行过，随后游戏自行关闭 - 请看下方应先移除什么。",
+  "verdict.pipeline_failed": "插件的处理流程失败 - 请看它指出的阶段。",
+  "verdict.nr_then_pipeline": "神经渲染运行过，随后插件的处理流程失败 - 请看它指出的阶段。",
   "verdict.feed_crashed": "feed 启动后崩溃 - 这是 feeder 的问题；请换一个 feeder 版本。",
   "verdict.out_of_memory": "游戏内存不足 - 请降低纹理质量和抗锯齿，然后重新启动游戏。",
   "verdict.feed_stopped": "已经开始，随后 feed 停止 - 原因见下方。",

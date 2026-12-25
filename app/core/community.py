@@ -18,6 +18,7 @@ text is built, and people still have to read their own description.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -1092,15 +1093,32 @@ def found_by_the_check(findings, crash: str = "") -> list[str]:
     saw faulting. The verdict alone said "see the stage it names" and named
     none (dlss5-aio#9). As it is shared, so it can be shown before."""
     from .reportprivacy import public_text
+    # what the person answered in the game is not something the check found
+    findings = [f for f in findings or () if not str(f.title).startswith("In the game you answered")]
     said: list[str] = []
     for level in ("bad", "warn"):
-        said = said or [str(f.title) for f in findings or () if getattr(f, "level", "") == level]
+        said = said or [str(f.title) for f in findings if getattr(f, "level", "") == level]
     if crash and not any("Windows recorded" in x for x in said):
         said.insert(0, f"Windows recorded: {crash}")
-    return [" ".join(public_text(x).split())[:200] for x in said[:3]]
+    # Windows names some files with their folder, and cleaning a path takes
+    # the rest of the line with it: the file and the error code are the point
+    said = [re.sub(r"(fault(?:ed|ing) in )[^\n]*[\\/]", r"\1", x) for x in said[:3]]
+    return [" ".join(public_text(x).split())[:200] for x in said]
 
 
-def issue_url(rec: dict, note: str = "", found=()) -> str:
+def builds_in(man) -> str:
+    """The release of each part an install put in, from its record: every
+    shared result came with "build: -", and which one failed was a guess."""
+    parts = man.get("components") if isinstance(man, dict) else None
+    if not isinstance(parts, dict):
+        return ""
+    return ", ".join(f"{name} {str(parts[name])[:40]}" for name in (
+        "optiscaler", "feeder", "standalone", "bridge", "upstream", "renodx", "renodx_sf", "uplift", "foveated",
+        "dlssnr-amd", "remix_runtime", "reshade", "dxvk", "dlssnr", "dlss", "mfg") if isinstance(parts.get(name), str)
+        and parts[name])
+
+
+def issue_url(rec: dict, note: str = "", found=(), builds: str = "") -> str:
     """Opening sends prefilled text to GitHub; submitting publishes the issue."""
     from urllib.parse import quote
     from . import update
@@ -1123,7 +1141,7 @@ def issue_url(rec: dict, note: str = "", found=()) -> str:
             + ({"dlss": "- the game ships: DLSS\n", "fsr": "- the game ships: FSR, no DLSS\n",
                 "xess": "- the game ships: XeSS, no DLSS\n",
                 "none": "- the game ships: no DLSS, FSR or XeSS\n"}.get(rec.get("up"), ""))
-            + f"- build: {rec.get('build') or '-'}\n"
+            + f"- build: {', '.join(x for x in (rec.get('build'), public_text(builds)) if x) or '-'}\n"
             f"- gpu: {rec.get('gpu') or '-'} ({rec.get('sm') or '-'}), "
             f"driver {rec.get('driver') or '-'}\n"
             f"- tool: {rec.get('tool') or '-'}\n"
@@ -1146,7 +1164,7 @@ def issue_url(rec: dict, note: str = "", found=()) -> str:
             f"?labels=result&title={quote(title)}&body={quote(body)}")
 
 
-__all__ = ["record", "found_by_the_check", "block", "parse", "said_verdict", "counts", "fetch", "for_game", "advice",
+__all__ = ["record", "found_by_the_check", "builds_in", "block", "parse", "said_verdict", "counts", "fetch", "for_game", "advice",
            "measured_note", "issue_url", "FEED_URL", "MIN_REPORTS",
            "MIN_MEASURED", "MARKER", "settings_of", "clean_settings",
            "page_settings", "settings_row", "worked_settings", "MIN_SETTINGS",
