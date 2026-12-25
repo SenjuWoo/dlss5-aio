@@ -26,7 +26,9 @@ use. The installer puts it beside the ReShade of every ReShade route.
 - PNG encoder: `third_party\stb\stb_image_write.h`, nothings/stb **v1.19**
   (commit 6b5799bae8a1fe3792691ef4b72ae26434c3e799, the last one touching the
   file; SHA-256 5d89edc8bffd848f3e138b2a1dbec67aadbed591894bde16ade7c83dc233af9b),
-  public domain or MIT (licence text at the end of the file). Compiled in with
+  public domain or MIT (licence text at the end of the file). Nine products of
+  two `int` are cast to the wider type they are stored in, for the code scan;
+  the hash is that of the file before. Compiled in with
   `STBI_WRITE_NO_STDIO` (memory output only), so no new imports.
 - Smoke test: `test\run_test.bat` builds a fake ReShade host (exports
   `ReShadeRegisterAddon/Event/Overlay`, `ReShadeGetConfigValue`,
