@@ -1511,8 +1511,11 @@ def is_shelf(folder: Path) -> bool:
 def _kept_games(shelf: Path, depth: int = 0) -> list[Game]:
     """The games in a folder games are kept in; [] when it is one game's own
     folder that merely has such a name."""
-    shelf = next((shelf / sub for name, sub in _KEPT_IN.items()
-                  if shelf.name.lower() == name and _isdir(shelf / sub)), shelf)
+    sub = _KEPT_IN.get(shelf.name.lower())
+    if sub and _isdir(shelf / sub):
+        shelf /= sub
+    elif shelf.name.lower() in ("gog galaxy", "ubisoft game launcher"):
+        return []                       # only the store itself
     try:
         inside = sorted(shelf.iterdir(), key=lambda p: p.name.lower())
     except OSError:

@@ -560,6 +560,9 @@ class FoldersOfGames(Case):
         d = self.folder("Ubisoft Game Launcher/UbisoftConnect.exe", "Ubisoft Game Launcher/games/",
                         "Ubisoft Game Launcher Core/UpcElevationService.exe", name="Ubisoft")
         self.assertEqual((games.picked(d), games.picked(d / "Ubisoft Game Launcher")), ([], []))
+        d = self.folder("Ubisoft Game Launcher/UbisoftConnect.exe", "Ubisoft Game Launcher/shareplay/shareplay.exe",
+                        name="Ubisoft")
+        self.assertEqual(games.picked(d), [])
         d = self.folder("Library/Alpha/Alpha.exe", name="Amazon Games")
         self.assertEqual(self.picked(d), [("Alpha", "Library/Alpha")])
 
