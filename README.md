@@ -42,9 +42,10 @@ only where the row says driver; DLSS, FSR and XeSS files can be updated on any P
 
 Steam, Epic, GOG, Ubisoft Connect, EA, Battle.net, Xbox, Amazon, itch.io and other launchers,
 emulators with their games, plain `Games` folders on every local drive, and anything you add by
-hand. Tools, SDKs and dedicated servers are left out. Sort by name, launcher, graphics API, route or
-status, filter by what is installed, works or needs an update, search by name or launcher, choose the
-cover size, and Ctrl+click to change several games at once.
+hand: one game, or a whole `Games` or `SteamLibrary` folder. Tools, SDKs and dedicated servers are
+left out. Sort by name, launcher, graphics API, route or status, filter by what is installed, works
+or needs an update, search by name or launcher, choose the cover size, and Ctrl+click to change
+several games at once.
 
 ![The library: covers with paper tags, each with the game's DLSS version, and a banner for the games picked](docs/images/aio-library.png)
 

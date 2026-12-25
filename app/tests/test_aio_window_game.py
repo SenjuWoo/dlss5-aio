@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -596,6 +597,109 @@ class GamePageTests(unittest.TestCase):
         words = ctl_game.share_words(rec, dlss.FEEDER, True, "person")
         self.assertIn("generación de fotogramas " + t("val.on"), words)
         self.assertNotRegex(words, r"\b(the|your|worked|frame generation)\b")
+
+    def test_a_failed_result_says_what_the_check_found(self):
+        """The verdict alone says "see the stage it names" (dlss5-aio#9)."""
+        rep = diagnose.Report(route=dlss.STANDALONE)
+        rep.add(diagnose.OK, "ReShade loaded.")
+        rep.add(diagnose.WARN, "Running on zero-motion guides.")
+        rep.add(diagnose.BAD, "The pipeline failed at DLSS SR feature creation: C:\\Users\\Someone\\Game\\x.dll.")
+        said = community.found_by_the_check(rep.findings)
+        self.assertEqual(len(said), 1)
+        self.assertIn("The pipeline failed at DLSS SR feature creation", said[0])
+        self.assertNotIn("Someone", said[0])
+        self.assertEqual(community.found_by_the_check(rep.findings, "game.exe faulted in dxgi.dll 0x80000003")[0],
+                         "Windows recorded: game.exe faulted in dxgi.dll 0x80000003")
+        self.assertEqual(community.found_by_the_check(rep.findings[:2]), ["Running on zero-motion guides."])
+        self.assertEqual(community.found_by_the_check([]), [])
+        # Windows names some files with their folder: the file and the code stay
+        self.assertEqual(community.found_by_the_check([], r"Game.exe faulted in C:\Program Files (x86)\A b\x.dll 0xC0000005"),
+                         ["Windows recorded: Game.exe faulted in x.dll 0xC0000005"])
+        many = [SimpleNamespace(level="bad", title=x) for x in ("One.", "Two.", "Three.", "Windows recorded: y.dll")]
+        self.assertEqual(community.found_by_the_check(many, "y.dll")[0], "Windows recorded: y.dll")
+        # the person's own answer is not a finding, and hides none
+        rep.findings[2].title = "In the game you answered: it does not work."
+        self.assertEqual(community.found_by_the_check(rep.findings), ["Running on zero-motion guides."])
+        verdict = "The add-on's pipeline failed - see the stage it names."
+        rec = community.record(self.g, dlss.STANDALONE, "failed", version="3.0.0")
+        body = urllib.parse.unquote(community.issue_url(rec, verdict, said))
+        self.assertIn("The check found:\n- " + said[0] + "\n", body)
+        self.assertEqual(community.said_verdict(body.split("body=", 1)[1]), verdict)
+        self.assertEqual(community.parse(body)["route"], dlss.STANDALONE)
+        self.assertIn(f"what the check found ({said[0].rstrip('.')})", ctl_game.share_words(rec, dlss.STANDALONE, False, "", said))
+        self.assertNotIn("check found", ctl_game.share_words(rec, dlss.STANDALONE, False, ""))
+
+    def test_a_shared_result_is_about_the_route_that_was_played(self):
+        """An OptiScaler session was shared as a feeder result, because the
+        dropdown had moved on by then (dlss5-aio#6)."""
+        a = self.app
+        man = self.record(path=dlss.OPTI, components={"dlssnr": "310.8.0", "optiscaler": "v0.9", "own_fg": "x"})
+        self.enter()
+        rep = diagnose.Report(route=dlss.OPTI)
+        rep.verdict = "The game refused OptiScaler's swapchain."
+        rep.add(diagnose.BAD, "OptiScaler could not take the swapchain over.")
+        for shown, installed in ((dlss.OPTI, dlss.OPTI), (dlss.FEEDER, dlss.OPTI), (dlss.FEEDER, dlss.FEEDER)):
+            a.route, a._last_diag, a._last_crash = shown, rep, None
+            opened = []
+            with patch.object(diagnose, "_manifest", return_value={**man, "path": installed}), \
+                    patch.object(community, "settings_of", return_value={"wa": 70}), \
+                    patch.object(community, "record", wraps=community.record) as record, \
+                    patch.object(self.shell, "ask", return_value=True) as ask, \
+                    patch.object(ctl_game.webbrowser, "open", opened.append):
+                a.share_result()
+            record.assert_called_once()
+            args, more = record.call_args
+            self.assertEqual(args[1:3], (dlss.OPTI, "failed"))
+            # another install's settings say nothing about this session
+            self.assertEqual(more["settings"], {"wa": 70} if installed == dlss.OPTI else None, (shown, installed))
+            url = urllib.parse.unquote(opened[0])
+            self.assertIn(f"on the `{dlss.OPTI}` route", url)
+            self.assertIn("- OptiScaler could not take the swapchain over.", url)
+            self.assertIn("- build: " + ("optiscaler v0.9, dlssnr 310.8.0" if installed == dlss.OPTI else "-") + "\n", url)
+            self.assertIn("OptiScaler could not take the swapchain over", ask.call_args.args[1])
+
+    def test_the_person_says_whether_a_game_without_a_trace_was_played(self):
+        """No log is what a game shows that was not started, and what one
+        shows that loaded nothing: the first went out as "did not work"."""
+        a = self.app
+        self.record()
+        self.enter()
+        rep = diagnose.Report(route=dlss.FEEDER)
+        rep.verdict, rep.never_ran = "Not started since the install - run the game once, then check again.", True
+        a._last_diag = rep
+        # a fault that is not this install's leaves it at that
+        for crash in (None, wincrash.Crash("", "Game.exe", r"C:\Windows\System32\ntdll.dll", "0xC0000005", "")):
+            a._last_crash = crash
+            self.assertTrue(a.share_offer())
+            with patch.object(self.shell, "ask", side_effect=[False, False]) as ask, \
+                    patch.object(community, "record", wraps=community.record) as record:
+                a.share_result()
+            self.assertEqual(ask.call_args_list[0].args[1], t("ask.did_it_show"))
+            self.assertEqual((record.call_args.args[2], record.call_args.kwargs["said_by"]), ("failed", "person"))
+        # an install that did not finish, or was taken back, was no session
+        for start in verdicts.NO_INSTALL:
+            with patch.object(rep, "verdict", start + " - install again."):
+                self.assertFalse(a.share_offer(), start)
+        a.entry["manifest"]["complete"] = False
+        self.assertFalse(a.share_offer())
+
+    def test_a_lighter_work_area_is_offered_for_the_installed_route_only(self):
+        """The page's value belongs to the route shown: after a crash at 40%
+        the dropdown on another route made 50% the 'lighter' one."""
+        a = self.app
+        self.record(path=dlss.OPTI)
+        self.enter()
+        a.result = {"kind": "diagnosis", "ok": False, "ran": True, "findings": [], "title": "The game crashed"}
+        a.entry["manifest"] = {"path": dlss.OPTI}
+        a.route, a.settings["workres"] = dlss.OPTI, 100
+        self.assertTrue(a.work_area_offer())
+        a.route = dlss.NATIVE
+        self.assertFalse(a.work_area_offer())
+        # what the installed route reads is asked of its record
+        a.route, a.game.api, a.game.bitness = dlss.OPTI, "DX11", 64
+        for dxvk in (True, False):
+            a.entry["manifest"] = {"path": dlss.FEEDER, "dxvk": dxvk}
+            self.assertEqual(a.work_applies(dlss.FEEDER), not dxvk)
 
     def test_the_driver_s_reasons_say_what_the_driver_module_says(self):
         items = [SimpleNamespace(sm=sm, driver="610.47") for sm in (75, 86, 89, 120, 999)]

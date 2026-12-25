@@ -18,7 +18,9 @@ from unittest.mock import patch
 os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publishers
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core import emulators, foldertree, games, installer, library, log, pe, prefs, steaminfo, watch  # noqa: E402
+from core import (covers, dlss, dlssupdate, emulators, foldertree, games, installer, library, log, pe,  # noqa: E402
+                  prefs, steaminfo, watch)
+from core.ui import ctl_library  # noqa: E402
 
 
 def program(path: Path, size: int = 200) -> Path:
@@ -432,6 +434,246 @@ class StartersAndPicks(Case):
         library.save([g], {}, "1", 0)
         again = games.enrich(self.reload()[0][0])           # as after a restart, when the folder changed
         self.assertEqual((again.exe, again.exe_from), (stub, "hand"))
+
+
+class FoldersOfGames(Case):
+    """A folder that only says games are kept in it is neither a title nor a
+    game: "games" was shared as the name of The Black Ice (dlss5-aio#5)."""
+    SHIP = "Ice-Win64-Shipping.exe"
+
+    def test_the_title_comes_from_the_game_not_from_the_folder_it_is_kept_in(self):
+        for i, (folder, exe, title) in enumerate((
+                ("games", f"TheBlackIce/Binaries/Win64/{self.SHIP}", "TheBlackIce"),
+                ("Games", f"Binaries/Win64/{self.SHIP}", "Ice"),
+                ("Game", self.SHIP, "Ice"),
+                ("Juegos/Bayonetta", "Bayonetta.exe", "Bayonetta"),
+                ("Game", "Game.exe", "Game"),
+                ("Black Ice", "Game/Ice.exe", "Black Ice"),
+                ("XboxGames/Black Ice/Content", "Ice.exe", "Black Ice"),
+                ("steamapps/common/ELDEN RING/Game", "eldenring.exe", "ELDEN RING"),
+                ("Games/ELDEN RING/Game", "eldenring.exe", "ELDEN RING"))):
+            with self.subTest(folder=folder, exe=exe):
+                d = self.root / str(i) / folder
+                program(d / exe, 4000)
+                self.assertEqual(games.manual(d).name, title)
+                g = games.Game(name=d.name, folder=d, source="Folder")
+                self.assertEqual(games.enrich(g).name, title)
+
+    def test_a_title_a_store_gave_stays(self):
+        exe = program(self.root / "Games" / "Ice.exe", 4000)
+        g = games.enrich(games.Game(name="The Black Ice", folder=exe.parent, source="Steam"))
+        self.assertEqual((g.exe, g.name), (exe, "The Black Ice"))
+
+    def test_a_title_taken_from_a_program_follows_the_program(self):
+        """Frozen, the card and a shared result named another game."""
+        d = self.root / "Games"
+        ice, bay = program(d / "Black Ice" / "Ice.exe", 9000), program(d / "Bayonetta" / "Bayonetta.exe", 4000)
+        g = games.manual(d)
+        self.assertEqual((g.name, g.exe), ("Black Ice", ice))
+        g.exe = bay
+        self.assertEqual(games.enrich(g, chosen=True).name, "Bayonetta")
+        # one game went, another came
+        g = games.manual(d)
+        ice.unlink()
+        self.assertEqual((games.enrich(g).name, g.exe), ("Bayonetta", bay))
+
+    def test_a_whole_drive_has_no_name_of_its_own(self):
+        top = Path(self.root.anchor)
+        self.assertEqual(games.title_of(top, top / "Ice" / "Binaries" / "Win64" / self.SHIP), "Ice")
+        self.assertEqual(games.title_of(top, top / self.SHIP), "Ice")
+        self.assertEqual(games.title_of(top, None), str(top))
+
+    def test_every_game_in_a_folder_of_games_is_added(self):
+        d = self.root / "Games"
+        ice, bay = program(d / "Black Ice" / "Ice.exe", 4000), program(d / "Bayonetta" / "Bayonetta.exe", 4000)
+        (d / "Saves").mkdir()
+        program(d / "SteamLibrary" / "steamapps" / "common" / "Third" / "Third.exe", 4000)
+        self.assertEqual({(g.name, g.exe) for g in games.picked(d)}, {("Black Ice", ice), ("Bayonetta", bay)})
+
+    def picked(self, d: Path) -> list:
+        return sorted((g.name, g.folder.relative_to(d).as_posix()) for g in games.picked(d))
+
+    def folder(self, *files: str, name: str = "Games") -> Path:
+        d = Path(tempfile.mkdtemp(dir=self.root)) / name
+        for x in files:
+            if x.endswith("/"):
+                (d / x).mkdir(parents=True)
+            else:
+                program(d / x, 4000)
+        return d
+
+    def test_one_game_in_such_a_folder_keeps_its_own(self):
+        """Not the folder of games: another game in it would be read as this one."""
+        for beside in ("Saves/", "SteamLibrary/steamapps/common/Third/Binaries/Win64/Third-Win64-Shipping.exe",
+                       "Lossless Scaling/LosslessScaling-Win64-Shipping.exe"):
+            with self.subTest(beside=beside):
+                self.assertEqual(self.picked(self.folder("Black Ice/Ice.exe", beside)), [("Black Ice", "Black Ice")])
+
+    def test_what_comes_with_games_is_not_a_game(self):
+        self.assertEqual(self.picked(self.folder(
+            "Black Ice/Ice.exe", "_Redist/vc_redist.x64.exe", "DirectX/DXSETUP.exe", "Installers/setup_ice.exe",
+            "Old/unins000.exe")), [("Black Ice", "Black Ice")])
+        self.assertEqual(self.picked(self.folder(
+            "Fortnite/Fortnite.exe", "Launcher/EpicGamesLauncher.exe", "DirectXRedist/DXSETUP.exe",
+            name="Epic Games")), [("Fortnite", "Fortnite")])
+
+    def test_the_folders_of_the_stores(self):
+        two = ("Alpha/Alpha.exe", "Beta/Beta.exe")
+        d = self.folder(*("steamapps/common/" + x for x in two), name="SteamLibrary")
+        want = [(x, f"steamapps/common/{x}") for x in ("Alpha", "Beta")]
+        self.assertEqual(self.picked(d), want)
+        self.assertEqual(len(self.picked(d / "steamapps")), 2)
+        d = self.folder("GalaxyClient.exe", "client.dll", *("Games/" + x for x in two), name="GOG Galaxy")
+        self.assertEqual(self.picked(d), [("Alpha", "Games/Alpha"), ("Beta", "Games/Beta")])
+        d = self.folder(*("GOG Games/" + x for x in two), "Epic Games/Gamma/Gamma.exe")
+        self.assertEqual([x for x, _f in self.picked(d)], ["Alpha", "Beta"])
+        d = self.folder("Epic Games/Gamma/Gamma.exe", "Ubisoft/Delta/Delta.exe")
+        self.assertEqual([x for x, _f in self.picked(d)], ["Delta", "Gamma"])
+        d = self.folder("Black Ice/Content/Ice.exe", "Bayonetta/Content/Bayonetta.exe", "GameSave/", name="XboxGames")
+        self.assertEqual(self.picked(d), [("Bayonetta", "Bayonetta/Content"), ("Black Ice", "Black Ice/Content")])
+
+    def test_a_tool_beside_the_games_does_not_stand_for_them(self):
+        for beside in (("7z2409-x64.exe", "System/"), ("x86/helper.exe",),
+                       ("Tools/LevelEditor.exe", "Mods/ModManager.exe")):
+            with self.subTest(beside=beside):
+                self.assertEqual(self.picked(self.folder("Alpha/Alpha.exe", "Beta/Beta.exe", *beside)),
+                                 [("Alpha", "Alpha"), ("Beta", "Beta")])
+
+    def test_a_game_with_several_programs_beside_it_is_not_lost(self):
+        """Nothing tells its editor from another game, so all are listed."""
+        for ice in (("Ice.exe", "ice.dll"), ("bin/x64/Ice.exe",)):
+            for mods in ("ModManager/ModManager.exe", "ModManager/ModManager-Win64-Shipping.exe"):
+                with self.subTest(ice=ice, mods=mods):
+                    d = self.folder(*ice, mods, "WorldBuilder/WorldBuilder.exe")
+                    got = games.picked(d)
+                    self.assertEqual([(g.folder, g.exe) for g in got[:1]], [(d, d / ice[0])])
+                    self.assertEqual({g.name for g in got[1:]}, {"ModManager", "WorldBuilder"})
+
+    def test_a_store_s_own_program_is_not_a_game(self):
+        self.assertEqual(self.picked(self.folder(
+            "Battle.net.exe", "x.dll", "Battle.net.15123/Battle.net.exe", "Diablo IV/Diablo IV.exe",
+            name="Battle.net")), [("Diablo IV", "Diablo IV")])
+        self.assertEqual(self.picked(self.folder(
+            "Riot Client/RiotClientServices.exe", "VALORANT/live/VALORANT.exe", name="Riot Games")),
+            [("VALORANT", "VALORANT")])
+        d = self.folder("Ubisoft Game Launcher/UbisoftConnect.exe", "Ubisoft Game Launcher/upc.dll",
+                        "Ubisoft Game Launcher/games/Anno/Anno.exe", name="Ubisoft")
+        for at in (d, d / "Ubisoft Game Launcher"):
+            self.assertEqual([(g.name, g.folder.name) for g in games.picked(at)], [("Anno", "Anno")])
+        d = self.folder("Ubisoft Game Launcher/UbisoftConnect.exe", "Ubisoft Game Launcher/games/",
+                        "Ubisoft Game Launcher Core/UpcElevationService.exe", name="Ubisoft")
+        self.assertEqual((games.picked(d), games.picked(d / "Ubisoft Game Launcher")), ([], []))
+        d = self.folder("Ubisoft Game Launcher/UbisoftConnect.exe", "Ubisoft Game Launcher/shareplay/shareplay.exe",
+                        name="Ubisoft")
+        self.assertEqual(games.picked(d), [])
+        d = self.folder("Library/Alpha/Alpha.exe", name="Amazon Games")
+        self.assertEqual(self.picked(d), [("Alpha", "Library/Alpha")])
+
+    def test_a_folder_that_leads_back_to_itself_ends(self):
+        d = self.folder("Alpha/Alpha.exe")
+        _winapi.CreateJunction(str(d), str(d / "GOG Games"))
+        self.addCleanup(os.rmdir, d / "GOG Games")
+        self.assertEqual([g.name for g in games.picked(d)], ["Alpha"])
+
+    def test_a_game_with_such_a_name_stays_one_game(self):
+        for files, name in ((("Ice.exe", "ice.dll", "Tools/Tool.exe", "Server/Server.exe"), "Games"),
+                            (("Engine/Binaries/Win64/Prereq.exe", f"Ice/Binaries/Win64/{self.SHIP}", "Other/a.exe"),
+                             "Games"),
+                            (("Ice.exe",), "Games"), (("One/One.exe", "Two/Two.exe"), "Collection"),
+                            (("Ice.exe", "Tools/LevelEditor.exe"), "Games"),
+                            (("Ice.exe", "Mods/ModManager.exe"), "Games"),
+                            (("bin/Ice.exe", "Kit/Kit.exe"), "Games")):
+            with self.subTest(files=files):
+                d = self.folder(*files, name=name)
+                got = games.picked(d)
+                self.assertEqual([g.folder for g in got], [d])
+                if "Ice.exe" in files:
+                    self.assertEqual(got[0].exe, d / "Ice.exe")
+        self.assertEqual(len(games.picked(self.folder("Ice.exe") / "Ice.exe")), 1)
+        self.assertEqual([g.exe for g in games.picked(self.root / "gone" / "Games")], [None])
+
+    def test_an_entry_of_2_x_for_the_whole_folder_is_split_when_it_is_added_again(self):
+        """It stood for one of them. What was chosen for it goes there, also
+        when the game's own folder starts another program."""
+        self.set(covers, "ROOT", self.root / "covers")
+        for more in ((), ("Alpha/Config.exe",)):
+            with self.subTest(more=more):
+                d = self.folder("Alpha/Alpha.exe", *more, "Beta/Beta.exe")
+                if more:
+                    program(d / more[0], 90000)
+                prefs.set_(ctl_library.MANUAL_KEY, [str(d)])
+                games.set_api_override(d, "DX12")
+                prefs.set_(ctl_library.NAMES_KEY, {ctl_library.name_key(d): "Mine", "other": "x"})
+                # left alone until then: a drive can be away
+                old, = ctl_library.with_manual([])
+                self.assertEqual((old.folder, old.api, prefs.get(ctl_library.MANUAL_KEY)), (d, "DX12", [str(d)]))
+                dlssupdate.set_held(old, True)
+                picture = covers.dir_of(old) / "user-cover.png"
+                picture.parent.mkdir(parents=True)
+                picture.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(64))
+                found = games.picked(d)
+                a, b = found
+                # nothing on screen: the program a scan would show
+                self.assertIs(ctl_library._by_own_folders(d, found, old.exe if more else None), a)
+                self.assertEqual((a.name, a.folder, b.name), ("Alpha", d / "Alpha", "Beta"))
+                self.assertFalse(ctl_library.added(d))
+                self.assertEqual((a.api, games.api_override(b.folder), games.api_override(d)), ("DX12", "", ""))
+                self.assertEqual(prefs.get(ctl_library.NAMES_KEY),
+                                 {ctl_library.name_key(a.folder): "Mine", "other": "x"})
+                self.assertEqual([dlssupdate.held(g) for g in (a, b, old)], [True, False, False])
+                self.assertEqual((list(covers.user(a)), covers.user(b)), (["cover"], {}))
+
+    def test_an_entry_that_stands_for_something_else_is_not_split(self):
+        d = self.folder("Zeta/Zeta.exe", "Epic Games/Gamma/Gamma-Win64-Shipping.exe")
+        prefs.set_(ctl_library.MANUAL_KEY, [str(d)])
+        games.set_api_override(d, "DX9")
+        found = games.picked(d)
+        self.assertEqual([g.name for g in found], ["Zeta"])
+        self.assertIsNone(ctl_library._by_own_folders(d, found, None))
+        # a scan would show Zeta by now, the card shows a game whose drive is away
+        found = games.picked(d)
+        self.assertIsNone(ctl_library._by_own_folders(d, found, d / "Alpha" / "Alpha.exe"))
+        self.assertEqual((ctl_library.added(d), games.api_override(d), games.api_override(found[0].folder)),
+                         (True, "DX9", ""))
+
+    def test_a_game_removed_from_beside_such_a_game_stays_removed(self):
+        d = self.folder("Ice.exe", "ice.dll", "ModManager/ModManager.exe", "WorldBuilder/WorldBuilder.exe")
+        prefs.set_(ctl_library.MANUAL_KEY, [str(d), str(d / "WorldBuilder")])
+        self.assertEqual([g.name for g in ctl_library.with_manual([])], ["Ice", "WorldBuilder"])
+
+    def test_a_game_s_own_folder_wins_over_the_one_it_is_kept_in(self):
+        d = self.folder("Beta/Beta.exe")
+        shelf, own = games.manual(d), games.manual(d / "Beta")
+        for both in ([shelf, own], [own, shelf]):
+            self.assertEqual(games.same_exe_once(both), [own])
+        # ... unless something was chosen for that
+        games.set_api_override(d, "DX9")
+        self.assertEqual(games.same_exe_once([own, shelf]), [shelf])
+
+    def test_a_folder_named_gog_games_is_still_listed(self):
+        """Games moved from another PC are in no registry; hiding the folder
+        would hide what is installed in it."""
+        self.assertNotIn("gog games", games.STORE_FOLDERS)
+
+
+class KnownPrograms(Case):
+    def test_baldur_s_gate_3_is_read_by_its_program(self):
+        """bg3.exe carries Direct3D 12 names and draws with Vulkan."""
+        for name, api in (("bg3.exe", "Vulkan"), ("bg3_dx11.exe", "DX11")):
+            exe = program(self.root / name[:-4] / name, 4000)
+            exe.write_bytes(exe.read_bytes() + (b"d3d12.dll\0D3D12Core\0" if api == "Vulkan" else b"d3d11.dll\0"))
+            self.assertEqual(games.manual(exe).api, api)
+            line, = dlss.quirks(exe, api)
+            self.assertIn("pick the one you play", line)
+        # set by hand, the person's word stands
+        games.set_api_override(exe.parent.parent / "bg3", "DX11")
+        self.assertEqual(games.manual(self.root / "bg3" / "bg3.exe").api, "DX11")
+
+    def test_elden_ring_says_what_its_anti_cheat_means(self):
+        for name, app in (("eldenring.exe", "1245620"), ("nightreign.exe", "2622380")):
+            line, = dlss.quirks(Path(name), "DX12")
+            for word in ("Easy Anti-Cheat", "offline", name, app, "no DLSS"):
+                self.assertIn(word, line)
 
 
 class DesktopPrograms(Case):

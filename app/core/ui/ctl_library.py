@@ -8,6 +8,7 @@ thread, the hidden-games list cached from settings.
 """
 from __future__ import annotations
 
+import copy
 import itertools
 import queue
 import threading
@@ -16,8 +17,8 @@ import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
-from .. import (anticheat, community, components, diagnose, dlss, foldertree, games, gpu, installer, library, log,
-                prefs, sources, update)
+from .. import (anticheat, community, components, covers, diagnose, dlss, dlssupdate, foldertree, games, gpu,
+                installer, library, log, prefs, sources, update)
 from .. import i18n
 from . import art, imaging
 from . import theme as T
@@ -48,6 +49,13 @@ def remember_manual(folder) -> None:
     have = [str(f) for f in (prefs.get(MANUAL_KEY, []) or []) if isinstance(f, str)]
     if str(folder).lower() not in {f.lower() for f in have}:
         prefs.set_(MANUAL_KEY, have + [str(folder)])
+
+
+def added(folder) -> bool:
+    """Is this folder one the person added?"""
+    v = prefs.get(MANUAL_KEY, [])
+    return str(folder).lower() in {str(Path(f)).lower() for f in (v if isinstance(v, list) else [])
+                                   if isinstance(f, str)}
 
 
 def forget_manual(folder) -> None:
@@ -104,7 +112,10 @@ def with_manual(gs: list) -> list:
         if str(p).lower() in have or not p.is_dir():
             continue
         try:
-            g = games.manual(p)
+            # what is beside a game whose own folder is called "Games" has an
+            # entry of its own, or was removed
+            g = (next((g for g in games.picked(p) if g.folder == p), None) if games.is_shelf(p) else None
+                 ) or games.manual(p)
         except Exception:
             log.exception(f"reading the added folder {p}")
             continue
@@ -114,6 +125,39 @@ def with_manual(gs: list) -> list:
             out.append(g)
             have.add(str(p).lower())
     return out
+
+
+def _by_own_folders(shelf: Path, found: list, shown: Path | None):
+    """Before 3.0 a folder of games was listed as one game, the first program
+    found in it. Added again, it is remembered by its games, and what was
+    chosen for that entry goes to the game whose program its card showed:
+    that game is returned, or None when nothing was split. Worker thread only."""
+    if any(g.folder == shelf for g in found) or not added(shelf):
+        return None
+    old = games.Game(name="", folder=shelf)
+    exe = shown or games.manual(shelf).exe
+    g = next((g for g in found if exe and g.folder in exe.parents), None)
+    if g is None:
+        return None             # it stands for something that was not found now
+    for chosen, choose in ((games.api_override, games.set_api_override),
+                           (games.bitness_override, games.set_bitness_override)):
+        if chosen(shelf) and not chosen(g.folder):
+            choose(g.folder, chosen(shelf))
+        choose(shelf, None)
+    names = prefs.get(NAMES_KEY)
+    if isinstance(names, dict) and name_key(shelf) in names:
+        names = {name_key(g.folder): names[name_key(shelf)], **names}
+        del names[name_key(shelf)]
+        prefs.set_(NAMES_KEY, names)
+    if dlssupdate.held(old):
+        dlssupdate.set_held(g, True)
+        dlssupdate.set_held(old, False)
+    for kind, picture in covers.user(old).items():
+        if kind not in covers.user(g):
+            covers.set_user(g, kind, picture)
+    games.enrich(g)
+    forget_manual(shelf)
+    return g
 
 
 class LibraryControl:
@@ -733,11 +777,11 @@ class LibraryControl:
         self.refresh("library", soft=True)
 
     # ------------------------------------------------------------ the saved library
-    def remember_library(self) -> None:
-        if self._recheck:
-            return
-        if self.have_library() and (self._rows or not library.FILE.is_file()):
-            library.save(self.all_games, self._rows, update.VERSION, self._sm())
+    def remember_library(self, no_rows: bool = False) -> None:
+        """Without a row nothing is written over a saved library, unless
+        `no_rows` says that one has to go."""
+        if self.have_library() and (self._rows or self._recheck or no_rows or not library.FILE.is_file()):
+            library.save(self.all_games, self._rows, update.VERSION, self._sm(), frozenset(self._recheck))
 
     def load_cached(self) -> bool:
         try:
@@ -785,6 +829,10 @@ class LibraryControl:
         self._rows.update(rows)
         for f in folders:
             self._recheck.discard(f)
+        # read again, one can show the program of another
+        exes = [str(g.exe).lower() for g in self.all_games if g.exe and getattr(g, "emu", None) is None]
+        if len(set(exes)) < len(exes):
+            self.all_games = games.same_exe_once(self.all_games)
         if not self._recheck:
             self.remember_library()
         self.library_soon()
@@ -1055,27 +1103,38 @@ class LibraryControl:
         if not d:
             return
         self._side_line(i18n.t("status.reading_folder", folder=Path(d).name or d))
+        listed = list(self.all_games)
+        shown = next((x.exe for x in listed if self.added_by_hand(x) and x.folder == Path(d)), None)
 
         def work():
+            found = split = None
             try:
-                self.q.put(("picked", (d, games.manual(Path(d)))))
+                found = games.picked(Path(d))
+                g = _by_own_folders(Path(d), found, shown)
+                if g is not None:
+                    # one that is listed already, read with what was chosen there
+                    split = [(x, games.enrich(copy.copy(x))) for x in listed if x.folder == g.folder]
             except Exception as e:
                 log.exception("reading the picked folder", e)
-                self.q.put(("picked", (d, None)))
+            self.q.put(("picked", (d, found, split)))
         threading.Thread(target=work, daemon=True).start()
 
     def _on_picked(self, payload) -> None:
-        """The folder the person chose was read: open the game in it."""
-        d, g = payload
+        """The folder the person chose was read: open the game in it, or list
+        the games in it."""
+        d, found, split = payload
         self._side_line("")
-        if g is None or not g.exe:
+        found = [g for g in found or () if g.exe]
+        if not found:
             self.shell.error(i18n.t("add.no_exe"), i18n.t("add.no_exe_text", folder=d))
             return
-        # A game the scan already found, under a name the person did not
-        # search for: open that one, and bring it back if it was hidden - a
-        # second card for the same executable only merged on the next start.
-        same = next((x for x in self.all_games if getattr(x, "exe", None)
-                     and (x.exe == g.exe or x.folder == g.folder)), None)
+        if split is not None:
+            self._drop_split(Path(d), split)
+        if len(found) > 1:
+            self._add_several(found)
+            return
+        g = found[0]
+        same = self._listed(g)
         if same is not None:
             if str(same.folder) in self.hidden():
                 self.set_hidden(same, False)
@@ -1084,14 +1143,51 @@ class LibraryControl:
             self.shell.status(i18n.t("status.already_listed", game=same.name))
             self.open_game(same)
             return
-        self.all_games.insert(0, g)
-        try:
-            remember_manual(g.folder)
-        except Exception:
-            log.exception("remembering the added folder")
+        self._add_games([g])
+        self.open_game(g)
+
+    def _drop_split(self, shelf: Path, read: list) -> None:
+        """The card _by_own_folders split gives way to its games. `read` holds
+        those listed already, each with a copy read again since."""
+        self._names_cache = None
+        for x in [x for x in self.all_games if self.added_by_hand(x) and x.folder == shelf]:
+            self.all_games = [y for y in self.all_games if y is not x]
+            self.forget_row(x)
+        for x, now in read:
+            self.forget_row(x)
+            vars(x).update(vars(now))
+        self.remember_library(no_rows=True)
+
+    def _listed(self, g):
+        """A game the scan already found, under a name the person did not
+        search for: that one is opened, and brought back if it was hidden - a
+        second card for the same executable only merged on the next start."""
+        return next((x for x in self.all_games if getattr(x, "exe", None)
+                     and (x.exe == g.exe or x.folder == g.folder)), None)
+
+    def _add_games(self, new: list) -> None:
+        self.all_games[:0] = new
+        for g in new:
+            try:
+                remember_manual(g.folder)
+            except Exception:
+                log.exception("remembering the added folder")
         self.query = ""
         self.filter = "all"
-        self._read_rows([g])
+        # before their rows are read: until then nothing is saved, and a window
+        # closed meanwhile would open again without them
+        self.remember_library()
+        self._read_rows(new)
         self.vr_page.games_changed()
-        self.root.after(1, self.remember_library)
-        self.open_game(g)
+
+    def _add_several(self, found: list) -> None:
+        known = [(g, self._listed(g)) for g in found]
+        hidden = self.hidden()
+        back = [x or g for g, x in known if str((x or g).folder) in hidden]
+        if back:
+            self._hide(back, False)
+        new = [g for g, x in known if x is None]
+        self._add_games(new)
+        self.shell.show("library")
+        n = len(new)
+        self.shell.status(LiveText(lambda: i18n.tn("status.added_n", n)))

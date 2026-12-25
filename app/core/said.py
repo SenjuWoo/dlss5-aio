@@ -26,6 +26,7 @@ CORE = ("core.crash_offer", "core.crash_off_too", "core.alt_proxy", "core.update
         "core.mix_native", "core.mix_upstream", "core.mix_opti_reshade", "core.mix_opti_fg", "core.mix_bridge",
         "core.mix_feeder", "core.mix_renodx", "core.mix_amd", "core.mix_uplift", "core.mix_standalone",
         "core.mix_foveated", "core.mix_remix",
+        "core.quirk_eac", "core.quirk_bg3",
         "core.auto_loaded", "core.auto_drawn", "core.auto_nothing", "core.auto_in_place", "core.auto_empty",
         "core.auto_stopped", "core.auto_unfinished", "core.auto_unseen", "core.auto_none_ran", "core.auto_report",
         "core.auto_still_running", "core.auto_elsewhere", "core.auto_no_frames", "core.auto_no_feed", "core.auto_left",

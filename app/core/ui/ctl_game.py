@@ -1015,10 +1015,12 @@ class GameControl:
             return True
         if route != dlss.FEEDER:
             return False
+        # a route that is not the one shown was installed with its own settings
+        s = self.settings if route == self.route else (getattr(self, "entry", {}) or {}).get("manifest") or {}
         # the helper mode runs at 100% (DLSS5-Feeder's own notes)
-        if self.settings.get("feed_helper"):
+        if s.get("feed_helper"):
             return False
-        return bool(g and g.bitness == 64 and g.api == "DX11" and not self.settings.get("dxvk"))
+        return bool(g and g.bitness == 64 and g.api == "DX11" and not s.get("dxvk"))
 
     def shown_setting(self, key: str) -> bool:
         """Is this setting on the page for the route? The one rule the page,
@@ -2600,7 +2602,9 @@ class GameControl:
             return
         self.busy, self.action = True, "diagnosing"
         self.job_game = g
-        route, fallback, applies = self.route or "", self.settings.get("workres", 100), self.work_applies()
+        route = self._installed_route()
+        fallback = self.settings.get("workres", 100) if route == self.route else 100
+        applies = self.work_applies(route)
 
         def work():
             try:
@@ -2894,7 +2898,7 @@ class GameControl:
                 return
             # one session of the person's own: the shared results for this
             # game on this route are the second point
-            sug = autotune.suggest(rows, target, m.resolution, self.route or "", m,
+            sug = autotune.suggest(rows, target, m.resolution, m.route, m,
                                    community.for_game(community.cached(), g))
             if sug is None:
                 return
@@ -2987,7 +2991,7 @@ class GameControl:
         """The work area into the installed game now, through the installer's
         own recovery boundary (backup, ownership hash, record): the value is
         read when the game starts. False: nothing was changed."""
-        g, route = self.game, self.route or ""
+        g, route = self.game, self._installed_route()
         if self.busy or g is None:
             return False
         self.busy = True
@@ -3027,7 +3031,8 @@ class GameControl:
         v = self.settings.get("workres", 100)
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             return False
-        return v > self.WORK_TRY and self.work_applies()
+        # the value on the page is the installed one only while that route is shown
+        return self.route == self._installed_route() and v > self.WORK_TRY and self.work_applies()
 
     def try_work_area(self) -> None:
         if not self.work_area_offer():
@@ -3076,10 +3081,14 @@ class GameControl:
 
     def share_offer(self) -> bool:
         """'share result': never for an install with the neural pass off
-        ("test without DLSS 5") - that session is not a result of the route."""
+        ("test without DLSS 5") - that session is not a result of the route -
+        nor without an install that finished."""
+        from .. import verdicts
+        if str(getattr(self._last_diag, "verdict", "")).startswith(verdicts.NO_INSTALL):
+            return False
         e = getattr(self, "entry", {}) or {}
         man = e.get("manifest")
-        return not ((isinstance(man, dict) and man.get("nr_off"))
+        return not ((isinstance(man, dict) and (man.get("nr_off") or man.get("complete") is False))
                     or getattr(e.get("installed_opt"), "nr_off", False) is True)
 
     def share_result(self) -> None:
@@ -3094,11 +3103,25 @@ class GameControl:
         if getattr(opt0, "nr_off", False) is True:
             self.write("!! not shared: this install has 'test without DLSS 5' on - the session says nothing about DLSS 5 on this route. Install again with it off, then share.", "warn")
             return
-        route = self.route or ""
+        try:
+            man = diagnose._manifest(g.install_dir) or {}
+        except Exception:
+            man = {}
+        # The route that was played, not the one the dropdown shows: an
+        # OptiScaler session was shared as a feeder result (dlss5-aio#6).
+        route = str(getattr(rep, "route", "") or man.get("path") or self.route or "")
+        if man.get("path") != route:
+            man = {}                # another install's build and settings
         from .. import verdicts
         seen = verdicts.outcome(str(getattr(rep, "verdict", "")))
+        # No trace of a start: only the person knows whether they played. A
+        # game that ran and logged nothing is worth sharing; one that was not
+        # started yet went out as "did not work".
+        unseen = getattr(rep, "never_ran", False) is True
+        if unseen:
+            seen = None
         said_by = ""
-        if self._last_crash is not None:
+        if self._last_crash is not None and not unseen:
             # Windows recorded the game faulting: an answer, on any route -
             # and marked, or a "confirm in the tab" verdict beside it would
             # leave the failure out of the list as an unseen outcome.
@@ -3127,12 +3150,8 @@ class GameControl:
             name, sm = gpu.detect()
         except Exception:
             name, sm = "unknown", None
-        try:
-            man = diagnose._manifest(g.install_dir) or {}
-        except Exception:
-            man = {}
         rec = community.record(
-            g, route or str(man.get("path") or ""), "worked" if worked else "failed",
+            g, route, "worked" if worked else "failed",
             # The game's own API, not the record's: a DXVK install records
             # "Vulkan", and its results went into the Vulkan class of games
             # instead of the DirectX 9 one they belong to (gate 2.0.6).
@@ -3140,13 +3159,16 @@ class GameControl:
             gpu_sm=sm, gpu_name=name or "", driver=gpu.driver_version() or "", version=update.VERSION,
             measured=self.measured_for(route), said_by=said_by,
             upscaler=self.game_class().partition("/")[2],
-            settings=community.settings_of(man, route or str(man.get("path") or "")),
-            bench=self._bench_share())
-        if not self.shell.ask(i18n.t("ask.share.title"), share_words(rec, route, worked, said_by),
+            settings=community.settings_of(man, route) if man else None,
+            bench=self._bench_share() if man else None)
+        found = [] if worked else community.found_by_the_check(getattr(rep, "findings", ()),
+                                                               diagnose.event_line(self._last_crash))
+        if not self.shell.ask(i18n.t("ask.share.title"), share_words(rec, route, worked, said_by, found),
                               i18n.t("btn.open_it"), i18n.t("btn.cancel")):
             return
         try:
-            webbrowser.open(community.issue_url(rec, str(getattr(rep, "verdict", ""))))
+            webbrowser.open(community.issue_url(rec, str(getattr(rep, "verdict", "")), found,
+                                                community.builds_in(man)))
         except Exception as e:
             self.write(f"[fail] could not open the browser ({e})", "err")
 
@@ -3952,7 +3974,7 @@ SHARED_SET_NAMES = {"fg": "share.set.fg", "mv": "set.provider", "nr": "share.set
                     "pa": "share.set.pa", "pr": "share.set.pr", "st": "set.nr_style", "wa": "set.workres"}
 
 
-def share_words(rec: dict, route: str, worked: bool, said_by: str) -> str:
+def share_words(rec: dict, route: str, worked: bool, said_by: str, found=()) -> str:
     """Everything a shared result carries, for the question before it opens."""
     t = i18n.t
     outcome = (t("share.worked") if not said_by else t("share.crashed") if said_by == "crash"
@@ -3967,6 +3989,8 @@ def share_words(rec: dict, route: str, worked: bool, said_by: str) -> str:
         details = t("share.details_cost", worked=outcome, cost=", ".join(cost))
     else:
         details = t("share.details", worked=outcome)
+    if found:
+        details = t("share.found", details=details, found="; ".join(x.rstrip(".") for x in found))
     if rec.get("up"):
         details = t("share.ships", details=details)
     chosen = rec.get("set")

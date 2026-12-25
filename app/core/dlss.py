@@ -1144,7 +1144,18 @@ BLURB = {
 # Per-executable facts the route texts cannot know. Found by people who did
 # the install by hand and wrote down why it failed; shown beside the
 # conflicts before INSTALL. Keys are lower-case executable names.
+_EAC_OFFLINE = ("{game} has no DLSS, FSR 2 or XeSS of its own: such a file here comes from a mod. "
+                "Started from Steam it runs Easy Anti-Cheat, which refuses these files. To use them, play "
+                "offline: start {exe} itself, with Steam running and a steam_appid.txt holding {appid} beside "
+                "it. Uninstall here before you play online again")
+_BG3 = ("Baldur's Gate 3 is two programs: bg3.exe draws with Vulkan, bg3_dx11.exe with DirectX 11, and Larian's "
+        "launcher asks which. What is installed here fits the one picked on this page: pick the one you play")
 QUIRKS: dict[str, str] = {
+    # Public reports on both games end at the anti-cheat (dlss5-aio#6,
+    # DLSS5-Autopilot#748 and #749).
+    "eldenring.exe": _EAC_OFFLINE.format(game="ELDEN RING", exe="eldenring.exe", appid=1245620),
+    "nightreign.exe": _EAC_OFFLINE.format(game="ELDEN RING NIGHTREIGN", exe="nightreign.exe", appid=2622380),
+    "bg3.exe": _BG3, "bg3_dx11.exe": _BG3,
     "quake3.exe": ("this Quake III executable loads opengl32.dll from "
                    "System32 and never sees ReShade's copy beside it - use "
                    "the ioquake3 build (ioquake3.org), which loads from its "

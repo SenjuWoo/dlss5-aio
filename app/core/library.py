@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 
 from . import prefs
@@ -135,14 +136,17 @@ def _key(g) -> str:
     return f"{g.folder}\x00{g.exe}"
 
 
-def save(all_games: list, rows: dict, version: str, sm) -> None:
-    """Write the library and its compatibility rows. Never raises."""
+def save(all_games: list, rows: dict, version: str, sm, unread: Iterable[str] = ()) -> None:
+    """Write the library and its compatibility rows. Never raises.
+
+    `unread` are the folders still being read: saved without their stamp, so
+    load() hands those games back for a fresh read."""
     try:
         data = {
             "schema": SCHEMA,
             "app_version": version,
             "sm": sm,
-            "games": [_to_json(g) for g in all_games],
+            "games": [_to_json(g) | ({"stamp": []} if str(g.folder) in unread else {}) for g in all_games],
             # The row keys are (folder, exe) tuples; JSON has string keys.
             "rows": {f"{f}\x00{e}": list(r) if r is not False else False
                      for (f, e), r in rows.items()},
