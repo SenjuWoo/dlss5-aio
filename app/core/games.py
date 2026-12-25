@@ -1526,8 +1526,9 @@ def _kept_games(shelf: Path, depth: int = 0) -> list[Game]:
     if any(p.name.lower() == "engine" and pe.find_game_exes(p) for p in below):
         return []                       # an Unreal game's own folder
     shelves = [p for p in below if is_shelf(p)] if depth < 2 else []
+    # the store's own versions are "Battle.net.<number>"
     own = [p for p in below if p not in shelves and p.name.lower() not in _NOT_A_GAME
-           and not p.name.lower().startswith("battle.net")]
+           and p.name.lower().split(".")[:2] != ["battle", "net"]]
     if shelf.name.lower() == "xboxgames":
         own = [p / "Content" if _isdir(p / "Content") else p for p in own]
     from concurrent.futures import ThreadPoolExecutor

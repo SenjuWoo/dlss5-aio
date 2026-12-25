@@ -550,7 +550,7 @@ static void stbiw__write_pixels(stbi__write_context *s, int rgb_dir, int vdir, i
    }
 
    if (stride_in_bytes == 0)
-      stride_in_bytes = x*comp;
+      stride_in_bytes = (ptrdiff_t) x*comp;
 
    for (; j != j_end; j += vdir) {
       for (i=0; i < x; ++i) {
@@ -655,7 +655,7 @@ static int stbi_write_tga_core(stbi__write_context *s, int x, int y, int comp, v
          jdir = -1;
       }
       if (stride_in_bytes == 0)
-         stride_in_bytes = x * comp;
+         stride_in_bytes = (ptrdiff_t) x * comp;
 
       for (; j != jend; j += jdir) {
          unsigned char *row = (unsigned char *) data + j * stride_in_bytes;
@@ -934,7 +934,7 @@ static int stbi_write_hdr_core(stbi__write_context *s, int x, int y, int comp, f
 
       s->func(s->context, buffer, (int) (dst - buffer));
       if (stride_in_bytes == 0)
-         stride_in_bytes = comp*x;
+         stride_in_bytes = (ptrdiff_t) comp*x;
 
       for(i=0; i < y; i++)
          stbiw__write_hdr_scanline(s, x, comp, scratch, data + stride_in_bytes*(stbi__flip_vertically_on_write ? y-1-i : i));
@@ -1279,7 +1279,7 @@ static void stbiw__encode_png_line(unsigned char *pixels, ptrdiff_t stride_bytes
    ptrdiff_t signed_stride = stbi__flip_vertically_on_write ? -stride_bytes : stride_bytes;
 
    if (type==0) {
-      memcpy(line_buffer, z, width*n);
+      memcpy(line_buffer, z, (size_t) width*n);
       return;
    }
 
@@ -1317,7 +1317,7 @@ STBIWDEF unsigned char *stbi_write_png_to_mem(const unsigned char *pixels, ptrdi
       return 0;
 
    if (stride_bytes == 0)
-      stride_bytes = x * n;
+      stride_bytes = (ptrdiff_t) x * n;
 
    if (force_filter >= 5) {
       force_filter = -1;
@@ -1355,7 +1355,7 @@ STBIWDEF unsigned char *stbi_write_png_to_mem(const unsigned char *pixels, ptrdi
       }
       // when we get here, filter_type contains the filter type, and line_buffer contains the data
       filt[j*(x*n+1)] = (unsigned char) filter_type;
-      STBIW_MEMMOVE(filt+j*(x*n+1)+1, line_buffer, x*n);
+      STBIW_MEMMOVE(filt+j*(x*n+1)+1, line_buffer, (size_t) x*n);
    }
    STBIW_FREE(line_buffer);
    zlib = stbi_zlib_compress(filt, y*( x*n+1), &zlen, stbi_write_png_compression_level);
@@ -1665,7 +1665,7 @@ static int stbi_write_jpg_core(stbi__write_context *s, int width, int height, in
    }
 
    if (stride_in_bytes == 0)
-      stride_in_bytes = comp*width;
+      stride_in_bytes = (ptrdiff_t) comp*width;
 
    quality = quality ? quality : 90;
    subsample = quality <= 90 ? 1 : 0;
@@ -1733,7 +1733,7 @@ static int stbi_write_jpg_core(stbi__write_context *s, int width, int height, in
                   ptrdiff_t base_p = (stbi__flip_vertically_on_write ? (height-1-clamped_row) : clamped_row)*stride_in_bytes;
                   for(col = x; col < x+16; ++col, ++pos) {
                      // if col >= width => use pixel from last input column
-                     ptrdiff_t p = base_p + ((col < width) ? col : (width-1))*comp;
+                     ptrdiff_t p = base_p + (ptrdiff_t) ((col < width) ? col : (width-1))*comp;
                      float r = dataR[p], g = dataG[p], b = dataB[p];
                      Y[pos]= +0.29900f*r + 0.58700f*g + 0.11400f*b - 128;
                      U[pos]= -0.16874f*r - 0.33126f*g + 0.50000f*b;
@@ -1771,7 +1771,7 @@ static int stbi_write_jpg_core(stbi__write_context *s, int width, int height, in
                   ptrdiff_t base_p = (stbi__flip_vertically_on_write ? (height-1-clamped_row) : clamped_row)*stride_in_bytes;
                   for(col = x; col < x+8; ++col, ++pos) {
                      // if col >= width => use pixel from last input column
-                     ptrdiff_t p = base_p + ((col < width) ? col : (width-1))*comp;
+                     ptrdiff_t p = base_p + (ptrdiff_t) ((col < width) ? col : (width-1))*comp;
                      float r = dataR[p], g = dataG[p], b = dataB[p];
                      Y[pos]= +0.29900f*r + 0.58700f*g + 0.11400f*b - 128;
                      U[pos]= -0.16874f*r - 0.33126f*g + 0.50000f*b;
