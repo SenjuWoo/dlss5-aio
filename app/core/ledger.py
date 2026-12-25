@@ -42,6 +42,16 @@ class Unreadable(OSError):
     is changed then: the change could not be undone afterwards."""
 
 
+def problem() -> str:
+    """Why the record cannot be read; "" when it can. Whoever lists what is
+    in force asks this too: an unreadable record is not an empty one."""
+    try:
+        _load()
+    except OSError as e:
+        return str(e)
+    return ""
+
+
 def _empty() -> dict:
     return {"version": VERSION, "held": {}, "log": []}
 
@@ -57,7 +67,10 @@ def _load() -> dict:
         data = json.loads(text)
     except ValueError as e:
         raise Unreadable(f"{path().name} is damaged: {e}") from e
-    if not isinstance(data, dict) or not isinstance(data.get("held"), dict):
+    held_ = data.get("held") if isinstance(data, dict) else None
+    if not isinstance(held_, dict) or not all(
+            isinstance(kind, dict) and all(isinstance(rec, dict) and isinstance(rec.get("items"), dict)
+                                           for rec in kind.values()) for kind in held_.values()):
         raise Unreadable(f"{path().name} is not a change record")
     if type(data.get("version")) is not int or data["version"] > VERSION:
         raise Unreadable(f"{path().name} was written by a newer version of this tool")

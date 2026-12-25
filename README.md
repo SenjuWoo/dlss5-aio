@@ -54,7 +54,7 @@ cover size, and Ctrl+click to change several games at once.
 - **Driver and Windows settings** are recorded with the value they had, and only taken back while the value is still the one this app wrote. What NVIDIA App, the control panel or you set since then stays.
 - **Files you edited afterwards** are kept beside the restored original, under a name containing `.dlss5-aio-displaced` (neural rendering) or `.dlss5-dlss-displaced` (DLSS, FSR and XeSS files).
 - **my PC** lists every change in force in every game, with one button that puts all of it back, and a history.
-- **A crash or power cut** in the middle leaves a record; the next install, update or uninstall of that game first finishes it or takes it back.
+- **A crash or power cut** in the middle leaves a record. The next install, repair or uninstall of that game puts a cut-off installation right; the next update or restore does the same for DLSS, FSR and XeSS files.
 
 Games with a known anti-cheat, games that are only played online and games that are running are
 skipped by updates of the whole library. Changed DLLs and injected add-ons can get an account banned; no tool can
@@ -104,7 +104,7 @@ and the exit code work in PowerShell and in scripts: 0 is done, 1 failed, 2 a wr
 | `DLSS5-AIO-cli --list-games` | Every game found on this PC, as JSON. |
 | `DLSS5-AIO-cli --scan-all` | The DLSS, FSR and XeSS versions of all of them, as JSON. Writes nothing. |
 | `DLSS5-AIO-cli --update-all` | Updates them, except games that are running, hidden, locked, only played online or have an anti-cheat. |
-| `DLSS5-AIO-cli --restore-all` | Puts every game's own DLSS, FSR and XeSS files back, except in running games. Neural rendering stays; `--remove` takes it out per game. |
+| `DLSS5-AIO-cli --restore-all` | Puts every game's own DLSS, FSR and XeSS files back, except in running games. A changed game whose program is missing counts as failed. Neural rendering stays; `--remove` takes it out per game. |
 | `DLSS5-AIO-cli "D:\Games\Game" --scan-dlls` | The versions in one game and the newest builds. |
 | `DLSS5-AIO-cli "D:\Games\Game" --update-dlls` | Updates one game, keeping the originals. With `--build 310.9.1` it gets that NVIDIA build instead of the newest. |
 | `DLSS5-AIO-cli "D:\Games\Game" --restore-dlls` | Puts its own files back. |

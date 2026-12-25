@@ -1154,6 +1154,7 @@
   "pc.changes": "alterado por esta ferramenta",
   "pc.changes_n": {"one": "{n} alteração em vigor", "other": "{n} alterações em vigor"},
   "pc.no_changes": "Nada. Todos os jogos e ajustes estão como antes.",
+  "pc.record_bad": "Não foi possível ler a lista de configurações alteradas do driver e do Windows ({why}). Elas ainda podem estar em vigor. Esta ferramenta não altera outras até que o arquivo seja reparado ou removido: {path}",
   "pc.every_game": "todos os jogos",
   "pc.fewer": "mostrar menos",
   "pc.and_more": {"one": "e mais {n}", "other": "e mais {n}"},

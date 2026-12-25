@@ -14,7 +14,6 @@ Nothing else was added: a form people abandon is worse than a blank one.
 from __future__ import annotations
 
 import tkinter as tk
-import tkinter.font as tkfont
 
 from .i18n import t, t_or
 from .ui import theme as T
@@ -96,7 +95,7 @@ class ReportDialog:
         it = k.text(pad, y + T.px(14), t("report.what_happened"), T.TEXT, 10, anchor="nw")
         it = k.text(pad, bottom(it) + T.px(4), t("report.sentence"), T.DIM, 9, anchor="nw", width=inner)
         y = bottom(it) + T.px(8)
-        line = tkfont.Font(font=T.mono(10)).metrics("linespace")
+        line = T.in_px(T.mono(10)).metrics("linespace")
         th = line * 5 + T.px(20)
         self.text_box = c.create_rectangle(pad, y, pad + inner, y + th, fill=T.SURF,
                                            outline="")

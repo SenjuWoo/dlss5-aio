@@ -122,12 +122,20 @@ def icons(size: int = 12) -> tuple:
 _measure: dict[tuple, tkfont.Font] = {}
 
 
+def in_px(font: tuple) -> tkfont.Font:
+    """The face at exactly its pixels. Made from the tuple as it is, Tk would
+    go through points, and for a size it has drawn before through those of the
+    monitor it was first drawn on: too narrow on one with another scale."""
+    family, size, *style = font
+    return tkfont.Font(family=family, size=size, weight="bold" if "bold" in style else "normal")
+
+
 def width(text: str, font: tuple) -> int:
     import tkinter as _tk
     key = (font, id(_tk._default_root))
     f = _measure.get(key)
     if f is None:
-        f = _measure[key] = tkfont.Font(font=font)
+        f = _measure[key] = in_px(font)
     return f.measure(text)
 
 

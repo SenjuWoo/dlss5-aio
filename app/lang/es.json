@@ -1154,6 +1154,7 @@
   "pc.changes": "cambiado por esta herramienta",
   "pc.changes_n": {"one": "{n} cambio activo", "other": "{n} cambios activos"},
   "pc.no_changes": "Nada. Todos los juegos y ajustes están como estaban.",
+  "pc.record_bad": "No se puede leer la lista de ajustes cambiados del controlador y de Windows ({why}). Esos ajustes pueden seguir activos. Esta herramienta no cambia otros hasta que el archivo se repare o se elimine: {path}",
   "pc.every_game": "todos los juegos",
   "pc.fewer": "mostrar menos",
   "pc.and_more": {"one": "y {n} más", "other": "y {n} más"},

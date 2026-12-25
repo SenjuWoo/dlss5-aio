@@ -1154,6 +1154,7 @@
   "pc.changes": "changed by this tool",
   "pc.changes_n": {"one": "{n} change in force", "other": "{n} changes in force"},
   "pc.no_changes": "Nothing. Every game and setting is as it was.",
+  "pc.record_bad": "The list of changed driver and Windows settings cannot be read ({why}). Those settings may still be in force. This tool changes no others until the file is repaired or removed: {path}",
   "pc.every_game": "every game",
   "pc.fewer": "show fewer",
   "pc.and_more": {"one": "and {n} more", "other": "and {n} more"},

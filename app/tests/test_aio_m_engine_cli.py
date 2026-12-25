@@ -274,6 +274,16 @@ class Library(Command):
         self.assertEqual((code, rows["Playing"]["state"], rows["Hidden"]["state"]), (0, "left alone", "restored"))
         self.assertNotIn("state", rows["No exe"])
 
+    def test_restore_all_does_not_pass_over_a_changed_game_without_its_program(self):
+        """A launcher in the middle of an update: the program is gone, the replaced files are not."""
+        (self.root / "No exe").mkdir()
+        du.record_path(self.found[-1]).write_text("{}", encoding="utf8")
+        code, doc, rows = self.document("--restore-all")
+        self.assertEqual((code, rows["No exe"]["state"], doc["summary"]["failed"]), (1, "failed", 1))
+        self.assertIn("still in place", rows["No exe"]["error"])
+        with patch.object(Path, "stat", side_effect=PermissionError(13, "Access is denied")):
+            self.assertEqual(entry._no_exe_row(self.found[-1])["state"], "left alone")
+
     def test_a_library_that_cannot_be_read_is_one_json_answer(self):
         with patch.object(games, "scan_all", side_effect=OSError("disk")):
             code, out, _err = self.run_main("--list-games")

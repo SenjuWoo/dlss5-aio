@@ -283,6 +283,26 @@ class Again(Bench):
         installer.uninstall(game)
         self.held(game, "nvngx_dlssnr.dll", b"MZ game v2 of this file", b"MZ game v1")
 
+    def test_a_change_of_route_that_was_killed_and_then_a_game_update(self):
+        """Between the two records there is none: what was kept of the first
+        install has to say that the game was updated since."""
+        for number, (old, new, points) in enumerate(((OPTI, FEEDER, (11, 13)), (NATIVE, OPTI, (9, 11)),
+                                                     (FEEDER, BRIDGE, (19, 21)))):
+            for at in points:
+                for updated in (True, False) if at == points[0] else (True,):
+                    with self.subTest(f"{old.path} > {new.path}", at=at, updated=updated):
+                        game = self.make_game(f"{number}-{at}-{updated}", api="DX12", files={"nvngx_dlssnr.dll": b"MZ game v1"})
+                        self.install(game, old)
+                        with Killed(game.folder, at), self.assertRaises(Crash):
+                            self.install(game, new)
+                        if updated:
+                            self.patched(game, nvngx_dlssnr=b"MZ game v2 of this file")
+                        installer.uninstall(game)
+                        self.assertEqual((Path(game.folder) / "nvngx_dlssnr.dll").read_bytes(),
+                                         b"MZ game v2 of this file" if updated else b"MZ game v1")
+                        self.assertFalse((Path(game.folder) / installer.KEPT_DIR).exists())
+                        self.assertFalse(game.installed)
+
     def test_a_record_from_before_the_stamp_goes_by_its_date(self):
         for updated in (True, False):
             with self.subTest(updated=updated):

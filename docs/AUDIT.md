@@ -17,7 +17,7 @@ Five separate reviews (safety and recovery, detection, speed, window, repository
 | Detection | Launchers, editors and patchers were taken for the game in several well-known titles, and Unity 6, SDL2, Electron and Game Pass games could get the wrong graphics API. |
 | Speed | A library scan read each folder several times, one game after another. Folders are read once, several games at a time. The watcher in the tray no longer reads every process on each pass. The library draws only the covers near the view. |
 | Window | Controls could not be reached with the keyboard, text ran out of dialogs in translated windows, a finished job could leave a "working" button, and much of the text was English in every language. |
-| Build | Python 3.12.10 with OpenSSL 3.0.16 became 3.14.11 with 3.5.10. The package lost about 750 unused files, dependencies are installed by hash, and releases are built and attested by the public workflow. |
+| Build | Python 3.12.10 with OpenSSL 3.0.16 became 3.14.11 with 3.5.10. The package went from 1013 to 102 files, dependencies are installed by hash, and releases are built and attested by the public workflow. |
 
 The driver settings were checked on real hardware: a value written for a test program was read back through NVIDIA's own interface, taken back, and the profile compared with the one before.
 

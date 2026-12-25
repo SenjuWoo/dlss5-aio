@@ -5699,6 +5699,8 @@ def _keep_previous(g, root: Path) -> None:
             _second_name(path, kept / str(len(rows) - 1))
         _write_atomic(kept / KEPT_INDEX, json.dumps({
             "files": rows, "absent": absent, "aside": [str(p) for p in _aside(root, names)],
+            # between the two records nothing else says whether the game was updated since
+            "exe_stamp": _exe_stamp(g.exe), "path": data.get("path"),
             "layers": [kind for kind in ("Vulkan", "OpenXR") if prefs.uses_layer(kind, root)],
             "gpu_pref": [r for r in _gpu_records(root, g, data.get("gpu_pref"))
                          if gpupref.backend.get(r["exe"]) == r.get("wrote")],
@@ -5710,24 +5712,29 @@ def _keep_previous(g, root: Path) -> None:
                            f"fails ({e}). Nothing was changed.") from e
 
 
-def _drop_kept(root: Path) -> None:
-    """The index first: the numbered files say nothing without it."""
+def _drop_kept(root: Path) -> bool:
+    """Whether nothing of it can be put back again. The index first: the
+    numbered files say nothing without it. Where a scanner holds the index,
+    they go all the same, and _kept sees that the record is no longer there."""
     kept = root / KEPT_DIR
     if not kept.is_dir() or _is_link(kept):
-        return
+        return True
+    gone = _delete(kept / KEPT_INDEX)
     try:
-        if not _delete(kept / KEPT_INDEX):
-            return
         for p in list(kept.iterdir()):
-            _delete(p, attempts=1)
+            if p.name != KEPT_INDEX:
+                _delete(p, attempts=1)
         kept.rmdir()
     except OSError:
         pass
+    return gone
 
 
 def _kept(root: Path) -> dict | None:
     """The previous install, when it is still kept and still wanted. One left
-    by a crash after the new install was complete is only in the way."""
+    by a crash after the new install was complete is only in the way, and one
+    whose record is neither here nor in its place was put back before and has
+    been taken out since."""
     kept = root / KEPT_DIR
     if not kept.is_dir() or _is_link(kept):
         return None
@@ -5740,7 +5747,11 @@ def _kept(root: Path) -> dict | None:
         fits = False
     if fits:
         now = _previous_manifest(root) or {}
-        if now.get("complete") is not True or net.sha256(root / MANIFEST) in hashes:
+        books = {_entry_key(n) for n in (MANIFEST,) + LEGACY_MANIFESTS}
+        books = [(kept / str(n), root / row["name"], row["sha256"]) for n, row in enumerate(data["files"])
+                 if _entry_key(row["name"]) in books]
+        there = not books or any(p.is_file() and net.sha256(p) == digest for *both, digest in books for p in both)
+        if there and (now.get("complete") is not True or net.sha256(root / MANIFEST) in hashes):
             return data
     _drop_kept(root)
     return None
@@ -5761,7 +5772,8 @@ def _put_previous_back(g, root: Path, log) -> str:
         return stuck
     if lost is None:
         return stuck
-    _drop_kept(root)
+    if not _drop_kept(root):    # put back a second time, it would undo what is done from here on
+        return f"{PUT_BACK_STUCK}: another program is using {KEPT_DIR}. Close it and try again."
     _forget_walk(g, root)
     log("      the install that was here before was put back" + (f", without {', '.join(lost)}" if lost else ""))
     if lost:
@@ -5776,9 +5788,11 @@ def _restore_kept(g, root: Path, data: dict, log) -> list[str] | None:
     theirs = {_entry_key(n) for n in [*(r["name"] for r in rows), *data["absent"]]}
     now = _sane_record(_previous_manifest(root) or {}, lambda *_: None)
     known = {r["sha256"] for r in rows}
+    kept_as = {digest: [root / r["name"] for r in rows if r["sha256"] == digest] for digest in known}
     for made in (now.get("hashes"), now.get("pending")):    # pending: ours too, caught before it was replaced
         if isinstance(made, dict):
             known |= {digest for digest in made.values() if isinstance(digest, str)}
+    then = {"exe_stamp": data.get("exe_stamp"), "path": STANDALONE if now.get("path") == STANDALONE else data.get("path")}
     gpu_pref = _gpu_records(root, g, data["gpu_pref"])
     # Only what the previous install did not have needs taking out; the rest
     # is written over below.
@@ -5804,7 +5818,7 @@ def _restore_kept(g, root: Path, data: dict, log) -> list[str] | None:
         try:
             _safe_target(root, dst, g.folder)
             have = net.sha256(dst) if dst.is_file() else ""
-            if have not in ("", row["sha256"], *known) and _games_own_now(dst, now, g.exe):
+            if have not in ("", row["sha256"], *known) and _games_own_now(dst, then, g.exe):
                 log(f"      kept {row['name']}: the game's own update put it there")
                 continue
             if have != row["sha256"]:
@@ -5833,10 +5847,13 @@ def _restore_kept(g, root: Path, data: dict, log) -> list[str] | None:
             continue
         try:
             if _safe_target(root, path, g.folder).is_file():
-                if net.sha256(path) not in known:
-                    if _games_own_now(path, now, g.exe):
+                have = net.sha256(path)
+                if have not in known:
+                    if _games_own_now(path, then, g.exe):
                         continue
                     _displace(path)
+                elif have in kept_as and not any(p.is_file() and net.sha256(p) == have for p in kept_as[have]):
+                    continue            # an original without its backup: the only copy there is
                 _unlink(path)
         except net.OutsideError:
             continue

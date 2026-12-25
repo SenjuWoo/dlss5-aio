@@ -583,6 +583,32 @@ class Pages(unittest.TestCase):
                 self.assertEqual([x for x, y in zip(said, english) if x == y], [], code)
                 self.no_english(*said, a.pc_item_detail(item), a.pc_item_words(putback.Item(putback.MOD, "", "")))
 
+    def test_words_are_measured_as_they_are_drawn_on_every_monitor(self):
+        """The same pixels are another point size on a monitor with another
+        scale, and Tk remembers the first."""
+        for dpi in (120, 96, 144, 96, 120):
+            self.scale(dpi)
+            for font in (T.mono(9), T.mono(10, True), T.label(11), T.label(12), T.display(34)):
+                item = self.c.create_text(0, 0, text="clear shader caches", font=font, tags=("page",))
+                x1, _y, x2, _y2 = self.c.bbox(item)
+                self.assertAlmostEqual(T.width("clear shader caches", font), x2 - x1, delta=3, msg=(dpi, font))
+        self.c.delete("page")
+
+    def test_my_pc_says_when_the_list_of_changed_settings_cannot_be_read(self):
+        a = self.app
+        item = putback.Item(putback.FILES, "Game 000", str(self.games[0].folder), "nvngx_dlss.dll", self.games[0])
+        for items in ([], [item]):
+            for bad in (ledger.problem(), "changes.json is damaged: x"):
+                with patch.object(a, "pc_load"), patch.multiple(a, pc_items=items, pc_record=bad, pc_checks=[]):
+                    self.shell.show("pc")
+                    a.refresh("pc")
+                    self.pump(0.05)
+                    said = " ".join(self.c.itemcget(i, "text") for i in self.c.find_withtag("page")
+                                    if self.c.type(i) == "text")
+                self.assertEqual("changes.json is damaged" in said and str(ledger.path())[:3] in said, bool(bad))
+                self.assertEqual(t("pc.no_changes") in said, not bad and not items)
+                self.assertEqual(t("pc.ready") in said, not bad)
+
     def test_a_line_that_was_cut_has_a_tip_with_all_of_it(self):
         tips = {}
         with patch.object(self.k, "tip", lambda tag, text: tips.update({tag: text})):

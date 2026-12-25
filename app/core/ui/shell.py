@@ -15,7 +15,6 @@ import functools
 import re
 import time
 import tkinter as tk
-import tkinter.font as tkfont
 from types import SimpleNamespace
 
 from .. import log, prefs, systools
@@ -1354,7 +1353,7 @@ class Dialog:
         w = min(T.px(560), int(rw * 0.9))
         # measure the text to size the card
         probe = tk.Canvas(root)
-        line = tkfont.Font(root=root, font=T.mono(12, True)).metrics("linespace")
+        line = T.in_px(T.mono(12, True)).metrics("linespace")
 
         def lower(width):
             """How far a title of more than one line moves the rest down."""

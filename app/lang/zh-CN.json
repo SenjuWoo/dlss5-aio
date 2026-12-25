@@ -1154,6 +1154,7 @@
   "pc.changes": "本工具所做的更改",
   "pc.changes_n": {"other": "{n} 项更改生效中"},
   "pc.no_changes": "没有。所有游戏和设置都保持原样。",
+  "pc.record_bad": "无法读取已更改的驱动和 Windows 设置列表（{why}）。这些设置可能仍然有效。在修复或删除该文件之前，本工具不会更改其他设置：{path}",
   "pc.every_game": "所有游戏",
   "pc.fewer": "收起",
   "pc.and_more": {"other": "还有 {n} 个"},

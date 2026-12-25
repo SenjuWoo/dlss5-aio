@@ -559,6 +559,19 @@ def _restore_row(g) -> dict:
     return _report_json(rep, "restored" if rep.done else "unchanged")
 
 
+def _no_exe_row(g) -> dict:
+    """--restore-all where no program was found, as in the middle of a
+    launcher's update: files that were replaced there are still in place."""
+    from core import dlssupdate as du
+    try:
+        du.record_path(g).stat()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        return {"state": "left alone", "reason": f"the folder cannot be read ({e.strerror or e})"}
+    return {"state": "failed", "error": f"{g.error or 'no executable found'}: the replaced files are still in place"}
+
+
 def _report_json(rep, state: str) -> dict:
     return {"state": state if rep.ok else "failed", "done": rep.done, "skipped": rep.skipped,
             "notes": rep.notes, "error": rep.error}
@@ -601,7 +614,9 @@ def library_command(what: str) -> int:
                 except Exception as e:
                     log.exception(f"{what} in {g.name}", e)
                     row.update(state="failed", error=str(e) or type(e).__name__)
-                failed = failed or row.get("state") == "failed"
+            elif what == "restore-all":
+                row.update(_no_exe_row(g))
+            failed = failed or row.get("state") == "failed"
             rows.append(row)
         doc["games"] = rows
         if what in ("update-all", "restore-all"):

@@ -61,6 +61,21 @@ class PutBack(unittest.TestCase):
         return SimpleNamespace(name=name, installed=installed, install_dir=self.dir / name,
                                folder=self.dir / name, exe=self.dir / name / "g.exe")
 
+    def test_an_unreadable_record_is_not_an_empty_one(self):
+        ledger.hold(tweaks.KIND, self.dir / "g.exe", "G", {"gpu": {"was": ledger.ABSENT, "wrote": ["GpuPreference=2"]}})
+        whole = ledger.path().read_text(encoding="utf8")
+        self.assertEqual((ledger.problem(), len(putback.find([]))), ("", 1))
+        for text in (whole[:-20], "", '{"version": 1, "held": {"windows": []}}',
+                     '{"version": 1, "held": {"windows": {"x": {"items": 5}}}}'):
+            ledger.path().write_text(text, encoding="utf8")
+            self.assertEqual(putback.find([]), [])
+            self.assertIn("changes.json", ledger.problem())
+            with self.assertRaises(ledger.Unreadable):
+                ledger.hold(tweaks.KIND, "x.exe", "", {"gpu": {"was": 1, "wrote": 2}})
+            self.assertEqual(ledger.path().read_text(encoding="utf8"), text)
+        ledger.path().unlink()
+        self.assertEqual(ledger.problem(), "")
+
     def world(self, running=()):
         """The modules' undo functions, recording instead of doing."""
         def uninstall(g, on_log=None):

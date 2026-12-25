@@ -35,8 +35,8 @@ Invariants
    `.dlss5-dlss-displaced-<time>`. A backup that is damaged is not put back
    and not deleted: the person is sent to the launcher, which can fetch the
    real one.
-2. A backup is made from the file on disk when there is none, and never
-   overwritten. Updating a build this module wrote keeps the first backup,
+2. A backup is made from the file on disk when there is none, after the
+   record names it, and never overwritten. Updating a build this module wrote keeps the first backup,
    and with that backup gone makes none: the file on disk is then byte for
    byte what this module wrote (the record's hash of it), not the game's
    own, and filing it as the original would let restore put it over a
@@ -1022,7 +1022,7 @@ def settle(g) -> list[str]:
                     continue          # restore and update both know what to do with it
                 said.append(f"{name}: changed to {v or 'another build'} since the update; "
                             f"restore original still puts the game's own {old} back")
-        else:
+        elif not _is(p, r["original_sha256"]):      # else an update that ended before it did anything
             said.append(f"{name}: changed to {v or 'another build'} by something else - left as it is")
     if len(keep) != len(rows):
         try:
@@ -1167,6 +1167,8 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
     bak = _ours(e.path)
     made, aside = False, None
     mine = r is not None and _matches(e.path, e.version, r)
+    new = dict(written=pe.file_version(Path(got)) or _number(build["label"]), size=_size(Path(got)),
+               label=build["label"], at=round(time.time()), sha256=net.sha256(Path(got)), **_stamp(g))
     try:
         broken = _damaged(bak, r) if bak.is_file() else ""
     except OSError as ex:
@@ -1201,19 +1203,23 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
                   f"{e.version} there is the build this tool wrote, so it is not backed up", "warn")
     elif not bak.is_file():
         # Invariant 2/7: no copy of what is there yet, and it is not the
-        # build the record says was written - so it is the game's.
+        # build the record says was written - so it is the game's. The record
+        # goes first: beside a backup nobody wrote down, a file the game's
+        # next update brings could not be told from one of ours.
+        if r is None:
+            r = {"path": e.rel, "family": e.family}
+            rows.append(r)
+        r.update(original=e.version, original_sha256=before, **new)
+        _keep_record(g, rows)
         try:
             _copy_whole(e.path, bak)
         except OSError as ex:
+            _keep_record(g, earlier)
             if net.is_disk_full(ex):
                 raise _Stop(f"{_full(folder, need)} Nothing was changed.", R_SPACE) from ex
             raise _Stop(f"the game's own {e.name} could not be backed up ({ex}); nothing was changed.",
                         R_READONLY) from ex
         made = True
-        if r is None:
-            r = {"path": e.rel, "family": e.family}
-            rows.append(r)
-        r.update(original=e.version, original_sha256=before)
     else:
         # A backup of the game's own is there, and the file is not a build
         # this module wrote (the record is gone, or the file changed since).
@@ -1238,8 +1244,7 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
             rows.append(r)
         r.update(original=pe.file_version(bak), original_sha256=net.sha256(bak))
     was = e.version
-    r.update(written=pe.file_version(Path(got)) or _number(build["label"]), size=_size(Path(got)),
-             label=build["label"], at=round(time.time()), sha256=net.sha256(Path(got)), **_stamp(g))
+    r.update(new)
     # Both sides of the swap are on the record before it: stopped in between,
     # the next look tells by the bytes which one is there.
     _keep_record(g, rows if not mine else [dict(x, over=before) if x is r else x for x in rows])

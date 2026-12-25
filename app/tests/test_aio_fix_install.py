@@ -202,6 +202,50 @@ class FailedInstall(Bench):
         self.assertFalse((root / installer.KEPT_DIR).exists())
         self.assertEqual(installer._previous_route(root), dlss.FEEDER)
 
+    def half_replaced(self, name):
+        """An install stopped half way over another that had moved a file of
+        the player's away, and somebody else has the index of the kept one open."""
+        game = self.make_game(name, api="DX12", files={"nvngx.dll": b"MZ the player's own"})
+        start, root = self.snap(game), Path(game.folder)
+        self.install(game, OPTI)
+        self.assertFalse((root / "nvngx.dll").exists())
+        with patch.object(installer, "_put_previous_back", return_value=""), self.assertRaises(CUT):
+            self.install(game, FEEDER, fail_at=4)
+        self.enterContext(patch.object(installer.time, "sleep"))
+        return game, start, (root / installer.KEPT_DIR / installer.KEPT_INDEX).open("rb")
+
+    def test_an_install_put_back_once_is_not_put_back_again(self):
+        """The next uninstall took the old install for one that still has to
+        go back, and deleted the player's own file."""
+        game, start, scanner = self.half_replaced("held")
+        with scanner, self.assertRaisesRegex(installer.InstallError, installer.PUT_BACK_STUCK):
+            installer.uninstall(game)
+        installer.uninstall(game)
+        self.same(start, self.snap(game))
+        self.assertFalse(game.installed)
+
+    def test_a_copy_that_could_not_be_dropped_is_known_to_be_spent(self):
+        """As a run that ended between putting it back and dropping it leaves it."""
+        game, start, scanner = self.half_replaced("spent")
+        drop, root = installer._drop_kept, Path(game.folder)
+        with scanner, patch.object(installer, "_drop_kept", lambda r: drop(r) or True):
+            installer.uninstall(game)
+            self.assertTrue((root / installer.KEPT_DIR / installer.KEPT_INDEX).is_file())
+            self.assertIsNone(installer._kept(root))
+        self.assertIsNone(installer._kept(root))
+        self.same(start, self.snap(game))
+
+    def test_an_original_without_its_backup_is_never_deleted(self):
+        game, _start, scanner = self.half_replaced("only copy")
+        scanner.close()
+        root = Path(game.folder)
+        data = installer._kept(root)
+        number = next(n for n, r in enumerate(data["files"]) if r["name"] == "nvngx.dll" + installer.BACKUP_SUFFIX)
+        (root / installer.KEPT_DIR / str(number)).unlink()
+        self.assertEqual((root / "nvngx.dll").read_bytes(), b"MZ the player's own")
+        installer._put_previous_back(game, root, lambda s: None)
+        self.assertEqual((root / "nvngx.dll").read_bytes(), b"MZ the player's own")
+
     def test_a_file_in_use_is_said_and_finished_later(self):
         game, _start = self.set_up(NATIVE)
         before, root, held = self.dated(game), Path(game.folder), []

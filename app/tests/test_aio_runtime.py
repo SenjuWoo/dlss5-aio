@@ -15,9 +15,10 @@ from unittest.mock import patch
 
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
-sys.path.insert(0, str(APP / "_tools"))
+sys.path[:0] = [str(APP / "_tools"), str(APP / "tests")]
 from fake_pe import dll
 from core import dlss, dlssupdate as du, gamelock, games, pe, prefs
+from test_aio_fix_recovery import Crash, Killed
 
 
 class RuntimeIntegration(unittest.TestCase):
@@ -78,6 +79,38 @@ class RuntimeIntegration(unittest.TestCase):
         du._copy_whole(source, target)
         self.assertEqual(target.read_bytes(), source.read_bytes())
         self.assertEqual(sentinel.read_bytes(), b"unclaimed previous file")
+
+    def test_an_update_that_was_killed_anywhere_ends_at_the_game_s_newest_file(self):
+        old, new, points, base = dll("1.0.0", size=8192), dll("1.5.0", size=8192), set(), self.root
+        for at in range(1, 9):
+            for patched in (False, True):
+                for later in ("restore", "update"):
+                    with self.subTest(at=at, patched=patched, later=later), \
+                            patch.object(du.runtimecatalog, "resolve", self.resolve):
+                        self.root = base / f"{at}-{patched}-{later}"
+                        target = self.runtime("dlss")
+                        self.game = games.Game("Fixture game", self.root, self.root / "Game.exe", 64, "DX12")
+                        self.game.exe.write_bytes(dll("1.0.0", size=8192))
+                        try:
+                            with Killed(self.root, at):
+                                du.update(self.game, catalog=self.catalog("dlss"))
+                        except Crash:
+                            points.add(at)
+                        du._digests.clear()
+                        if patched:
+                            target.write_bytes(new)
+                            self.game.exe.write_bytes(dll("1.0.1", size=8300))
+                        if later == "update":
+                            self.assertEqual(du.update(self.game, catalog=self.catalog("dlss")).error, "")
+                            self.assertEqual(pe.file_version(target), "2.0.0")
+                        rep = du.restore(self.game)
+                        self.assertTrue(rep.ok, rep.error)
+                        self.assertEqual(target.read_bytes(), new if patched else old)
+                        self.assertEqual(du.load_record(self.game), [])
+                        self.assertFalse(du._ours(target).exists())
+                        for p in self.root.glob("*" + du.DISPLACED_SUFFIX + "*"):
+                            self.assertEqual((patched, p.read_bytes()), (True, old))
+        self.assertGreaterEqual(len(points), 3)
 
     def test_hardlinked_lock_never_changes_the_other_file(self):
         folder = self.root / "linked-lock-game"

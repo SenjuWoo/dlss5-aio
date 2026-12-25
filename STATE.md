@@ -17,7 +17,7 @@ What is true now, for whoever works here next. History is in `CHANGELOG.md` and 
 - `dlssupdate.py` replaces DLSS, FSR and XeSS files and keeps its own record; its backups and the installer's can sit on one file, see the invariants at the top of that file.
 - `nvprofile.py` (driver), `gpupref.py` and `tweaks.py` (Windows) write settings; `ledger.py` records each with the value before it, and `putback.py` takes any of them back only while the value is still ours.
 - An undo ends at what belongs to the game now: a DLL that is not ours, in a game whose program changed since the record was made (`installer._games_own_now`, `dlssupdate._game_updated`), stays, and the older original goes aside. Without that change it is somebody's edit: kept beside the original that comes back.
-- Folders and backups are made after the record names them, and the record is written before the swap, so a process that ends anywhere leaves something an uninstall can finish.
+- Folders and backups are made after the record names them, and the record is written before the swap, so a process that ends anywhere leaves something an uninstall can finish. The install a new one replaces is kept whole in `.dlss5-aio-previous` until then, with the date of the game's program; it goes back once, and only while its record is there (`installer._kept`).
 - `foldertree.py` lets one scan read every folder once; whoever is about to write calls `dlss.forget_walk()` first.
 - `runtimecatalog.py` holds the pinned publisher builds and asks the publishers for newer ones. `DLSS5_AIO_OFFLINE=1` turns off every lookup nobody asked for.
 

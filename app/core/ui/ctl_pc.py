@@ -64,6 +64,7 @@ class PcControl:
         self.pc_checks: list | None = None  # syscheck.Check, worst first
         self.pc_cache: int | None = None    # bytes of compiled shaders
         self.pc_items: list | None = None   # putback.Item
+        self.pc_record = ""                 # why the list of changed settings cannot be read
         self.pc_spare: dict[str, int] = {}  # game folder -> bytes in backups that are a second copy
         self.pc_label = False               # NVIDIA's DLSS label is on
         self.pc_reading = False
@@ -303,7 +304,7 @@ class PcControl:
 
         def work():
             for name, read in (("pc_checks", lambda: syscheck.run({str(g.folder) for g in games})),
-                               ("pc_items", lambda: putback.find(games)),
+                               ("pc_record", ledger.problem), ("pc_items", lambda: putback.find(games)),
                                ("pc_label", tweaks.indicator_on), ("pc_cache", tweaks.cache_size),
                                ("pc_spare", lambda: self._pc_find_spare(games))):
                 try:

@@ -6,7 +6,7 @@ button for all of it, and the log of changes.
 """
 from __future__ import annotations
 
-from .. import net, putback, syscheck
+from .. import ledger, net, putback, syscheck
 from ..i18n import t, t_or, tn
 from . import theme as T
 from .parts import heading, history
@@ -43,7 +43,7 @@ class PcPage(Page):
         if checks is None:
             said = t("pc.reading")
         else:
-            bad = sum(ch.state == syscheck.WARN for ch in checks)
+            bad = sum(ch.state == syscheck.WARN for ch in checks) + bool(a.pc_record)
             said = tn("pc.look", bad) if bad else t("pc.ready")
         y = T.px(140) + self.under_title(said, pad + T.px(2), T.px(96), w)
         label = t("btn.check_again")
@@ -58,7 +58,7 @@ class PcPage(Page):
         y = heading(k, pad, y, w, t("pc.history"))
         if rows:
             y = history(k, pad, y, w, rows)
-        else:
+        elif not a.pc_record:
             c.create_text(pad, y, text=t("pc.no_history"), font=T.mono(9), fill=T.MUTED, anchor="w", tags=tags)
         return y + T.px(60)
 
@@ -132,7 +132,7 @@ class PcPage(Page):
         if items is None:
             c.create_text(x, y, text=t("pc.reading"), font=T.mono(9), fill=T.MUTED, anchor="w", tags=tags)
             return y + T.px(44)
-        if not items:
+        if not items and not a.pc_record:
             c.create_text(x, y, text=t("pc.no_changes"), font=T.mono(9), fill=T.MUTED, anchor="w", tags=tags)
             return y + T.px(44)
         free = not a.busy and not a.pc_job
@@ -140,7 +140,15 @@ class PcPage(Page):
             label, cmd, glyph, kind = t("btn.stop"), a.pc_stop, "close", "secondary"
         else:
             label, cmd, glyph, kind = t("btn.put_all_back"), lambda: a.pc_put_back(items), "back", "secondary"
-        bw = k.button_width(label, glyph, 10)
+        bw = k.button_width(label, glyph, 10) if items else 0
+        if a.pc_record:             # what is missing from the list below, or why there is none
+            said = t("pc.record_bad", why=a.pc_record, path=ledger.path())
+            for text in T.wrap(said, T.mono(9), w - bw - (T.px(24) if bw else 0), 6):
+                c.create_text(x, y, text=text, font=T.mono(9), fill=T.WARN, anchor="w", tags=tags)
+                y += T.px(20)
+            y += T.px(16)
+        if not items:
+            return y + T.px(8)
         k.button(x + w - bw, top + T.px(10), bw, label, cmd, glyph=glyph, kind=kind, h=T.px(38), size=10, tags=tags,
                  enabled=free or a.pc_job == "putback")
         y += T.px(8)

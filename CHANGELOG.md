@@ -48,7 +48,7 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - "Runtimes" is now called **DLSS files**, and much of the wording is plainer, in all five languages.
 
 **The package**
-- Python 3.14.11 with OpenSSL 3.5.10 instead of 3.12.10 with 3.0.16. About 750 unused files are gone.
+- Python 3.14.11 with OpenSSL 3.5.10 instead of 3.12.10 with 3.0.16. The download has 102 files instead of 1013.
 - Releases are built, tested and signed by GitHub Actions from the public source; `gh attestation verify` checks a download.
 - The old folders 01 to 06 have been removed from the repository. They stay in its history and in the v1.4.8 release.
 

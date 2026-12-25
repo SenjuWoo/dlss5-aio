@@ -36,7 +36,8 @@ class Result:
 
 
 def find(games) -> list[Item]:
-    """What is in force now. Reads records only; walks no game folder."""
+    """What is in force now. Reads records only; walks no game folder. When
+    ledger.problem() says something, the settings are missing from it."""
     from . import dlssupdate, nvprofile, remixdl, tweaks
     out = []
     for g in games:
@@ -56,7 +57,7 @@ def find(games) -> list[Item]:
         try:
             held = module.changed()
         except OSError:
-            continue                # an unreadable record is reported by its own page
+            continue                # ledger.problem() has the reason, my PC shows it
         for rec in held:
             exe = rec["target"]
             keys = [k for k in rec["items"] if k in module.BY_KEY]
