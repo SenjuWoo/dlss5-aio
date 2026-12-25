@@ -246,8 +246,11 @@ class LibraryControl:
         return set(self._hidden_cache)
 
     def set_hidden(self, g, hide: bool) -> None:
-        hid = self.hidden()
-        (hid.add if hide else hid.discard)(str(g.folder))
+        self._hide([g], hide)
+
+    def _hide(self, games_: list, hide: bool) -> None:
+        folders = {str(g.folder) for g in games_}
+        hid = self.hidden() | folders if hide else self.hidden() - folders
         prefs.set_("hidden_games", sorted(hid))
         self._hidden_cache = hid
         self.refresh("library")
@@ -538,10 +541,9 @@ class LibraryControl:
         return [g for g in self.all_games if g.exe and str(g.folder) in self.picked] if self.picked else []
 
     def hide_picked(self) -> None:
-        for g in self.picked_games():
-            self.set_hidden(g, True)
+        gone = self.picked_games()
         self.picked.clear()
-        self.refresh("library")
+        self._hide(gone, True)
 
     # ------------------------------------------------------------ covers
     def cover(self, g, w: int, h: int):
@@ -788,7 +790,7 @@ class LibraryControl:
         self.library_soon()
 
     def scan(self, full: bool = False) -> None:
-        if self.busy or self.scanning:
+        if self.scanning or self._held():
             return
         self.scanning = True
         self._recheck = set()
@@ -855,13 +857,19 @@ class LibraryControl:
                 self.q.put(("scanfail", traceback.format_exc()))
         threading.Thread(target=start, daemon=True).start()
 
+    def _side_line(self, words: str) -> None:
+        """What a scan or a folder being read says on the bottom line. A job
+        that runs meanwhile keeps the line."""
+        if not self.busy:
+            self.shell.busy(words)
+
     def _on_scan(self, text: str) -> None:
-        self.shell.busy(from_engine(text, SCAN_SAYS).lower())
+        self._side_line(from_engine(text, SCAN_SAYS).lower())
 
     def _on_scanned(self, payload) -> None:
         gs, rows = payload
         self.scanning = False
-        self.shell.busy("")
+        self._side_line("")
         kept = [g for g in self.all_games if g.source == "Manual" and not any(
             x.folder == g.folder for x in gs)]
         allg = kept + list(gs)
@@ -880,11 +888,12 @@ class LibraryControl:
         self.remember_library()
         self.check_stale()
         self.watch_refresh()
+        self.vr_page.games_changed()
         self.refresh("library")
 
     def _on_scanfail(self, text: str) -> None:
         self.scanning = False
-        self.shell.busy("")
+        self._side_line("")
         text = str(text or "")
         # said under the library's title: one line in a closed log was all a
         # rate-limited scan left behind (#163)
@@ -963,7 +972,7 @@ class LibraryControl:
         self.refresh("game")
 
         def work():
-            done = []
+            done, failed = [], []
             stopped = ""
             for n, g in enumerate(targets, 1):
                 if getattr(self, "_auto_stop", False):
@@ -979,6 +988,7 @@ class LibraryControl:
                     # read again here: the row's answer may be older than the folder
                     ac = anticheat.of_game(g)
                     if ac.present or ac.unknown:
+                        failed.append(g.name)
                         self.q.put(("log", (f"{g.name}: {'anti-cheat found' if ac.present else ac.unknown}"
                                             f" - not updated", "warn")))
                         continue
@@ -992,8 +1002,9 @@ class LibraryControl:
                         break
                 except Exception as e:
                     log.exception(f"updating {g.name}", e)
+                    failed.append(g.name)
                     self.q.put(("log", (f"{g.name}: {first_line(e)}", "err")))
-            self.q.put(("updated_all", (len(done), done, len(skipped), stopped)))
+            self.q.put(("updated_all", (len(done), done, len(skipped), stopped, failed)))
         threading.Thread(target=work, daemon=True).start()
 
     def _on_updstep(self, words: str) -> None:
@@ -1006,10 +1017,11 @@ class LibraryControl:
         self.shell.busy(i18n.t("status.stopping_batch"))
 
     def _on_updated_all(self, payload) -> None:
-        stopped = ""
+        stopped, failed = "", []
         if isinstance(payload, tuple):
             n, done, skipped = payload[:3]
             stopped = payload[3] if len(payload) > 3 else ""
+            failed = payload[4] if len(payload) > 4 else []
         else:
             n, done, skipped = int(payload or 0), [], 0
         self.watch_refresh()
@@ -1030,6 +1042,7 @@ class LibraryControl:
         if done:
             prefs.set_("last_verdicts", self.verdicts)
         self.shell.status(LiveText(lambda: i18n.tn("lib.updated_n", n)
+                               + (i18n.tn("dlss.batch_failed", len(failed), games=", ".join(failed)) if failed else "")
                                + (i18n.t("lib.updated_stopped", game=stopped) if stopped else "")
                                + (i18n.tn("lib.updated_left", skipped) if skipped else "")))
         self.check_stale()
@@ -1041,7 +1054,7 @@ class LibraryControl:
         d = filedialog.askdirectory(title=i18n.t("add.pick_title"), parent=self.root)
         if not d:
             return
-        self.shell.busy(i18n.t("status.reading_folder", folder=Path(d).name or d))
+        self._side_line(i18n.t("status.reading_folder", folder=Path(d).name or d))
 
         def work():
             try:
@@ -1054,8 +1067,7 @@ class LibraryControl:
     def _on_picked(self, payload) -> None:
         """The folder the person chose was read: open the game in it."""
         d, g = payload
-        if not self.busy:
-            self.shell.busy("")
+        self._side_line("")
         if g is None or not g.exe:
             self.shell.error(i18n.t("add.no_exe"), i18n.t("add.no_exe_text", folder=d))
             return
@@ -1080,5 +1092,6 @@ class LibraryControl:
         self.query = ""
         self.filter = "all"
         self._read_rows([g])
+        self.vr_page.games_changed()
         self.root.after(1, self.remember_library)
         self.open_game(g)

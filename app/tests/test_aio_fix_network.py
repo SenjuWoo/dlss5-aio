@@ -24,7 +24,7 @@ os.environ.setdefault("DLSS5_AIO_OFFLINE", "1")   # tests never reach the publis
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP))
 
-from core import gamelock, log, lookout, net, prefs, remixdl, selfupdate, sources, update, watch  # noqa: E402
+from core import gamelock, installer, log, lookout, net, prefs, remixdl, selfupdate, sources, update, watch  # noqa: E402
 
 REPO = "https://github.com/publisher/project/releases"
 URL = REPO + "/download/v1.2/part.dll"
@@ -471,6 +471,22 @@ class Locks(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+class RemixRelease(Offline):
+    def pick(self, *names):
+        rels = [{"tag_name": "v1", "assets": [{"name": n, "browser_download_url": REPO + "/" + n, "size": 5} for n in names]}]
+        with patch.object(net, "json_get", return_value=rels):
+            got = remixdl.resolve("https://github.com/publisher/mod")
+        return got.name, got.runtime.name if got.runtime else ""
+
+    def test_the_right_archive_of_a_release_is_taken(self):
+        self.assertEqual(self.pick("Mod-devtools.zip", "Mod.zip"), ("Mod.zip", ""))
+        self.assertEqual(self.pick("GTAIV-Remix-CompatibilityMod-1.8.0.zip", "Installer.exe", "GTAIV-Remix-RemixRuntime-1.8.0.zip"),
+                         ("GTAIV-Remix-CompatibilityMod-1.8.0.zip", "GTAIV-Remix-RemixRuntime-1.8.0.zip"))
+        self.assertEqual(self.pick("GTAIV-Remix-CompatibilityMod-1.5.2.zip"), ("GTAIV-Remix-CompatibilityMod-1.5.2.zip", ""))
+        with self.assertRaises(remixdl.NotAModError):
+            self.pick("Mod-symbols.zip", "Mod.7z")
+
+
 class RemixJournal(Offline):
     FILES = 40
 
@@ -494,6 +510,59 @@ class RemixJournal(Offline):
 
     def left(self):
         return sorted(p.relative_to(self.game).as_posix() for p in self.game.rglob("*") if p.is_file())
+
+    def test_a_mod_and_its_runtime_go_in_together_and_come_out_together(self):
+        """GTA IV since 1.7: the renderer is a zip of its own."""
+        mod, runtime = self.root / "Mod.zip", self.root / "RemixRuntime.zip"
+        with zipfile.ZipFile(mod, "w") as z:
+            for name in ("_options/rtx/deep/rtx.conf", "Mod/rtx.conf", "Mod/a.asi", "Mod/.trex/bridge.conf", "Mod/.trex/usd/ar/x.json",
+                         "Mod/update/common/shaders/y.fxc"):
+                z.writestr(name, "mod " + name)
+        (self.game / "update").mkdir()              # the game's own, empty
+        with zipfile.ZipFile(runtime, "w") as z:
+            for name in ("d3d9.dll", ".trex/d3d9.dll", ".trex/Bridge.conf"):
+                z.writestr(name, "runtime " + name)
+        fetch = remixdl.Fetch("v1", mod.name, REPO + "/download/v1/Mod.zip", mod.stat().st_size,
+                              runtime=remixdl.Fetch("v1", runtime.name, REPO + "/download/v1/R.zip", runtime.stat().st_size))
+        with patch.object(remixdl, "resolve", return_value=fetch), \
+                patch.object(net, "download", side_effect=lambda url, *a, **k: runtime if url.endswith("R.zip") else mod):
+            self.install()
+            self.assertEqual(self.left(), sorted((".dlss5-aio.lock", ".trex/bridge.conf", ".trex/d3d9.dll", "a.asi",
+                                                  ".trex/usd/ar/x.json", "update/common/shaders/y.fxc",
+                                                  "d3d9.dll", "d3d9.dll" + remixdl.BACKUP_SUFFIX, remixdl.RECORD, "rtx.conf")))
+            self.assertEqual((self.game / ".trex/bridge.conf").read_text(), "mod Mod/.trex/bridge.conf")
+            self.assertEqual(remixdl.installed(self.game)["runtime_asset"], runtime.name)
+            remixdl.remove(self.game)
+        self.assertEqual((self.game / "d3d9.dll").read_bytes(), b"the game's own")
+        self.assertEqual(sorted(p.name for p in self.game.rglob("*")), [".dlss5-aio.lock", "d3d9.dll", "update"])
+
+    def test_a_mod_whose_settings_were_changed_comes_out(self):
+        """One saved rtx.conf kept the mod in for good."""
+        self.install()
+        (self.game / "rtx.conf").write_bytes(b"saved in the mod's menu")
+        (self.game / "d3d9.dll").write_bytes(b"another renderer")
+        remixdl.remove(self.game)
+        self.assertIsNone(remixdl.installed(self.game))
+        kept = installer.DISPLACED_SUFFIX
+        self.assertEqual(self.left(), [".dlss5-aio.lock", "d3d9.dll", "d3d9.dll" + kept, "rtx.conf" + kept])
+        self.assertEqual((self.game / "d3d9.dll").read_bytes(), b"the game's own")
+        self.assertEqual((self.game / ("rtx.conf" + kept)).read_bytes(), b"saved in the mod's menu")
+
+    def test_staged_copies_of_a_mod_are_swept(self):
+        parts = [self.game / "textures" / "3.dds.x1.aio-part", self.game / "d3d9.dll.x1.aio-part"]
+        for step in (self.install, lambda: remixdl.remove(self.game)):
+            for part in parts:
+                part.parent.mkdir(exist_ok=True)
+                part.write_bytes(b"half a file")
+            step()
+            self.assertEqual([p for p in parts if p.exists()], [])
+
+    def test_a_mod_without_its_runtime_is_still_refused(self):
+        with zipfile.ZipFile(self.archive, "w") as z:
+            z.writestr("rtx.conf", "settings only")
+        with self.assertRaisesRegex(remixdl.NotAModError, "does not carry the Remix renderer"):
+            self.install()
+        self.assertEqual((self.game / "d3d9.dll").read_bytes(), b"the game's own")
 
     def test_the_record_is_written_twice_however_many_files_there_are(self):
         with patch.object(remixdl, "_save", side_effect=remixdl._save) as save:

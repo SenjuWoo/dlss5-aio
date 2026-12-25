@@ -12,7 +12,7 @@ import struct
 from collections.abc import Iterator
 from pathlib import Path
 
-from . import engineinfo, foldertree, log
+from . import engineinfo, foldertree, log, systools
 
 PE_X64 = 0x8664
 PE_X86 = 0x014C
@@ -73,7 +73,7 @@ def file_version(path) -> str:
     try:
         import ctypes
         import ctypes.wintypes as w
-        ver = ctypes.WinDLL("version", use_last_error=True)
+        ver = ctypes.WinDLL(str(systools.system_folder() / "version.dll"), use_last_error=True)
         # Absolute, always: the version API opens the file through the DLL
         # loader, which resolves a relative path against the DLL search path,
         # not the working folder. The release's PyInstaller bootloader calls

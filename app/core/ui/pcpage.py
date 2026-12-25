@@ -97,21 +97,19 @@ class PcPage(Page):
 
     # ------------------------------------------------------------ tools
     def _tools(self, x, y, w) -> int:
-        a, c, k = self.app, self.c, self.kit
+        a, k = self.app, self.kit
         free = not a.pc_job
         y = heading(k, x, y, w, t("pc.tools"))
         k.toggle(x, y + T.px(4), t("pc.label"), a.pc_label, a.pc_set_label, tags=("page",), enabled=free,
                  tip=t("pc.label_tip"), width=w)
-        c.create_text(x + T.px(30), y + T.px(26), text=T.fit(t("pc.label_note"), T.mono(9), w - T.px(30)),
-                      font=T.mono(9), fill=T.MUTED, anchor="w", tags=("page",))
+        k.line(x + T.px(30), y + T.px(26), t("pc.label_note"), w - T.px(30), tags=("page",))
         y += T.px(66)
         label = t("btn.clear_shaders")
         bw = k.button_width(label, "trash", 10)
         k.button(x, y - T.px(18), bw, label, a.pc_clear_caches, glyph="trash", h=T.px(38), size=10, tags=("page",),
                  enabled=free and bool(a.pc_cache))
         said = t("pc.reading") if a.pc_cache is None else t("pc.cache", size=f"{a.pc_cache / 1024 ** 3:.1f} GB")
-        c.create_text(x + bw + T.px(18), y + T.px(1), text=T.fit(said, T.mono(9), w - bw - T.px(18)),
-                      font=T.mono(9), fill=T.MUTED, anchor="w", tags=("page",))
+        k.line(x + bw + T.px(18), y + T.px(1), said, w - bw - T.px(18), tags=("page",))
         if a.pc_spare:
             y += T.px(48)
             label = t("btn.free_backups")
@@ -119,8 +117,7 @@ class PcPage(Page):
             k.button(x, y - T.px(18), bw, label, a.pc_free_backups, glyph="trash", h=T.px(38), size=10,
                      tags=("page",), enabled=free and not a.busy)
             said = t("pc.spare", size=net.human(sum(a.pc_spare.values())))
-            c.create_text(x + bw + T.px(18), y + T.px(1), text=T.fit(said, T.mono(9), w - bw - T.px(18)),
-                          font=T.mono(9), fill=T.MUTED, anchor="w", tags=("page",))
+            k.line(x + bw + T.px(18), y + T.px(1), said, w - bw - T.px(18), tags=("page",))
         return y + T.px(44)
 
     # ------------------------------------------------------------ changes
@@ -157,9 +154,9 @@ class PcPage(Page):
             c.create_text(x + name_w, y, text=T.fit(t(a.KIND_WORDS[item.kind]), T.mono(9), what_w - T.px(12)),
                           font=T.mono(9), fill=T.MUTED, anchor="w", tags=tags)
             room = w - name_w - what_w - undo_w
-            if item.detail and item.kind != putback.LABEL and room > T.px(60):
-                c.create_text(x + name_w + what_w, y, text=T.fit(item.detail, T.mono(9), room), font=T.mono(9),
-                              fill=T.DIM, anchor="w", tags=tags)
+            detail = a.pc_item_detail(item)
+            if detail and item.kind != putback.LABEL and room > T.px(60):
+                k.line(x + name_w + what_w, y, detail, room, T.DIM, tags=tags)
             k.link(x + w, y, undo, (lambda i=item: a.pc_put_back([i])) if free else (lambda: None), glyph="back",
                    colour=T.MUTED if free else T.DIM, anchor="e", tags=tags)
             y += T.px(30)

@@ -12,6 +12,7 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - **Library**: three cover sizes, sorting by launcher, graphics API, route and status, filters by state, the DLSS version on each cover, and play from the page of a game with neural rendering installed.
 - **Choose a build**: give one game an earlier DLSS build signed by NVIDIA when the newest does not suit it, in the window or with `--update-dlls --build`. "Update all" then leaves that game alone.
 - The background download of a new version of this app can be turned off in the help menu.
+- **RTX Remix**: GTA IV installs again. Its project now publishes the renderer as a second file, and both parts go in and come out together. Of a release with several files, developer tools are never taken for the mod.
 - **Command line**: `--list-games`, `--scan-all`, `--update-all`, `--restore-all`, with JSON output that also names a publisher that could not be reached. A failure ends with exit code 1 and an `error:` line; these four put it in the JSON. `DLSS5-AIO-cli.cmd` beside the program waits for the result, for scripts and for `>` in PowerShell.
 - The installer engine is up to date with DLSS5-Autopilot 3.0.1, with this fork's recovery rules kept.
 
@@ -20,14 +21,14 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - Anti-cheat: Call of Duty (Ricochet) and Marvel Rivals were read as clean, and a Skyrim mod file named "Ricochet" blocked Skyrim. Both are fixed. A folder that cannot be read counts as unknown instead of clean, and installing into a protected game from the command line needs `--allow-anticheat`. When a protected game still has files this app replaced, putting the game's own back is the first thing its row offers.
 - Downloads: components are checked against the SHA256 GitHub publishes, cached files are checked again before use, and redirects are held to the listed hosts.
 - **restore original** checks the backup before it writes, and keeps it when it is damaged.
-- A reinstall, repair or route change that fails, for whatever reason, puts the earlier installation back as it was, also without internet. After a crash the next start of an installation does it.
+- A reinstall, repair or route change that fails, for whatever reason, puts the earlier installation back as it was, also without internet. After a crash the next install, repair or uninstall of that game does it.
 - An uninstall that stopped half way, because a file was still in use, and an installation after it lost the game's own DLLs. The originals now survive a stop at any step, in any order.
-- When a game or an RTX Remix mod updates a file this app had replaced, uninstall keeps the new file instead of bringing the old one back.
+- When a game or an RTX Remix mod updates a file this app had replaced, **uninstall** and **restore original** keep the new file instead of bringing the old one back, and a repair or another update backs up the new one.
 - A game that moved to another library can be taken back completely, and a damaged installation record no longer locks the game.
 - An installation whose shaders would go through a linked folder into other games is refused before anything is written.
 - A folder with a second copy of OptiScaler no longer makes every installation fail. The copy is moved aside and comes back on uninstall.
 - When an installed game crashes within two minutes of starting, the app says so and offers to install without neural rendering.
-- An RTX Remix mod is only added or removed while the game is closed, and asks about an anti-cheat like every other change.
+- An RTX Remix mod is only added or removed while the game is closed, and asks about an anti-cheat like every other change. It can be removed after you changed its settings; your version of the file is kept beside it.
 - Windows' own tools are started by their full path. A `tasklist.exe` beside the app is never run.
 - The DLL updater no longer follows folder links out of the game folder, and a full disk is noticed before anything is written.
 
@@ -38,7 +39,7 @@ The app now covers everything around DLSS in a game, not only its files, and eve
 - DLSS files that a mod brought are shown and left alone.
 
 **Faster**
-- A scan reads several games at a time and each folder once; the watcher in the tray uses a fraction of the processor time it did; the library only draws what is on screen.
+- A scan reads several games at a time and each folder once; the watcher in the tray uses a fraction of the processor time it did; the library and the DLSS files page only draw what is on screen, so 400 games open as fast as 40.
 
 **The window**
 - Tab, Shift+Tab, Return, Space and the arrow keys reach everything. Touchpads scroll. Menus stay inside the window. Text and outlines have more contrast. The window follows the scaling of the monitor it is on.

@@ -24,6 +24,10 @@ MARKER_FILES = ("dlss5-feed.addon64", "dlss5-feed.addon32", "dlss5-feed-helper.a
                 "dlss5kur-kurulum.json", "dlss5-installer.json")
 
 
+# An install that was being replaced when the program stopped: whole, and put
+# back by the next install or uninstall.
+KEPT = ".dlss5-aio-previous/index.json"
+
 _ROLLED: dict = {}
 
 
@@ -198,7 +202,7 @@ class Game:
         """
         d = self.install_dir
         records = [d / m for m in MARKER_FILES if m.endswith(".json")]
-        if any(p.is_file() and not _rolled_back(p) for p in records):
+        if any(p.is_file() and not _rolled_back(p) for p in records) or (d / KEPT).is_file():
             return True
         if not any((d / m).is_file() for m in MARKER_FILES if not m.endswith(".json")):
             return False
@@ -893,7 +897,7 @@ def scan_emulators(progress=None) -> list[Game]:
 def _marked(d: Path) -> bool:
     """Has an install of ours - or an older release's - left its record here?"""
     try:
-        return any((d / m).is_file() for m in MARKER_FILES)
+        return any((d / m).is_file() for m in (*MARKER_FILES, KEPT))
     except OSError:
         return False
 

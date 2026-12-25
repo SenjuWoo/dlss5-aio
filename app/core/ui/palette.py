@@ -342,14 +342,15 @@ def whats_new_rows(shell) -> list:
     parts first (they have no single place to open from), then the window's."""
     from .. import i18n
     langs = ", ".join(label for code, label in i18n.choices() if code != "auto")
-    game = [(t("whatsnew.probe"), t("whatsnew.probe_text"), "", None),
+    game = [(t("whatsnew.driver"), t("whatsnew.driver_text"), "", None),
+            (t("whatsnew.build"), t("whatsnew.build_text"), "", None),
+            (t("whatsnew.probe"), t("whatsnew.probe_text"), "", None),
             (t("whatsnew.bench"), t("whatsnew.bench_text"), "", None),
-            (t("whatsnew.code"), t("whatsnew.code_text"), "", None),
             (t("whatsnew.worked"), t("whatsnew.worked_text"), "", None),
             (t("whatsnew.diag"), t("whatsnew.diag_text"), "", None),
-            (t("whatsnew.repair"), t("whatsnew.repair_text"), "", None),
-            (t("whatsnew.launch"), t("whatsnew.launch_text"), "", None)]
-    window = [(t("whatsnew.keep"), t("whatsnew.keep_text"), t("whatsnew.open"), lambda: shell.show("dlss")),
+            (t("whatsnew.repair"), t("whatsnew.repair_text"), "", None)]
+    window = [(t("whatsnew.pc"), t("whatsnew.pc_text"), t("whatsnew.open"), lambda: shell.show("pc")),
+              (t("whatsnew.keep"), t("whatsnew.keep_text"), t("whatsnew.open"), lambda: shell.show("dlss")),
               (t("whatsnew.lang"), langs, t("whatsnew.choose"),
                lambda: shell.on_language and shell.on_language()),
               ("ctrl+k", t("keys.ctrl_k"), t("whatsnew.open"), shell.open_palette)]

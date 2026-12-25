@@ -109,9 +109,8 @@ class LibraryPage(Page):
         self.add_btn = k.button(ax, T.px(36), aw, add_label if aw > T.px(46) else "", a.pick_folder,
                                 glyph="add", tags=tags, h=T.px(44), tip=t("tip.add_game"))
         fw = min(T.px(360), ax - T.px(12) - left)
-        prev = self.field.get() if self.field else a.query
         self.field = k.field(ax - T.px(12) - fw, T.px(38), fw, t("lib.search"),
-                             on_change=self._typed, on_enter=self._first, tags=tags, value=prev)
+                             on_change=self._typed, on_enter=self._first, tags=tags, value=a.query)
         # the count line under the title stops short of the search box, which
         # now starts where the title ends
         self.count_room = ax - T.px(12) - fw - T.px(16) - pad

@@ -30,6 +30,7 @@ from __future__ import annotations
 import functools
 import os
 import threading
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -312,6 +313,14 @@ _FN = {"init": 0x0150E828, "create_session": 0x0694D52E, "destroy_session": 0xDA
 _PUBLIC = {"set": 0x577DD202, "get": 0x73BF8338, "delete": 0xE4A26362}
 
 
+def _wide(text: str):
+    """The driver's text of 2048 UTF-16 units; an emoji in a folder name is two."""
+    import ctypes
+    held = ctypes.create_unicode_buffer(2048)
+    held.value = text.encode("utf-16-le", "surrogatepass")[:2 * 2047].decode("utf-16-le", "ignore")
+    return held
+
+
 @functools.lru_cache(maxsize=1)
 def _structs():
     """The three structures, laid out as nvapi.h has them (pack 4)."""
@@ -439,7 +448,7 @@ class _Session:
         app = self._App()
         app.version = self._version(self._App, 4)
         profile = c.c_void_p()
-        name = (c.c_wchar * 2048)(*str(exe).replace("\\", "/")[:2047])
+        name = _wide(str(exe).replace("\\", "/"))
         if self._call("find_app", self._h, name, c.byref(profile), c.byref(app),
                       quiet=(-166, -163)):
             return None
@@ -496,7 +505,7 @@ class _Session:
         self._call("save", self._h)
 
     def export(self, path) -> None:
-        name = (self._c.c_wchar * 2048)(*str(path)[:2047])
+        name = _wide(str(path))
         self._call("save_file", self._h, name)
 
 
@@ -579,11 +588,9 @@ def read(exe) -> Reading:
                                 if i in values and values[i].shared})
         out.states[option.key] = State(
             _named(option, raw), raw,
-            bool(wrote) and all(raw.get(i, ledger.ABSENT) == w for i, w in wrote.items()),
-            "" if nv == DEFAULT else "NVIDIA's own setting" if nv == "custom"
-            else label(option, nv),
-            "" if every in (DEFAULT, "custom") else label(option, every))
-        if any(w != ledger.ABSENT and i not in raw for i, w in wrote.items()):
+            bool(wrote) and all(_held_now(values, i, mine[i]) == w for i, w in wrote.items()),
+            "" if nv == DEFAULT else nv, "" if every in (DEFAULT, "custom") else every)
+        if any(w != ledger.ABSENT and i not in raw and not _is(values, i, w) for i, w in wrote.items()):
             out.lost.append(option.key)
     return out
 
@@ -681,6 +688,25 @@ def _is(values: dict[int, Value], setting: int, want) -> bool:
     return v is not None and (v.mine or v.nvidia) and v.now == want
 
 
+def _held_now(values: dict[int, Value], setting: int, rec: dict | None):
+    """What the driver holds for this program. A value of ours that is the
+    one NVIDIA ships is reported as NVIDIA's, and is still ours."""
+    v = values.get(setting)
+    if v is not None and not v.mine and rec is not None:
+        for wrote in (rec.get("wrote"), rec.get("over", ledger.ABSENT)):
+            if wrote != ledger.ABSENT and _is(values, setting, wrote):
+                return wrote
+    return v.now if v is not None and v.mine else ledger.ABSENT
+
+
+def _refused(exe, items: dict) -> None:
+    """The driver took none of it: the records say what is there again."""
+    ledger.confirm(KIND, exe, {n: r["over"] for n, r in items.items() if "over" in r})
+    ledger.release(KIND, exe, [n for n, r in items.items() if "over" not in r and n != PROFILE])
+    with suppress(DriverError):
+        _drop_profile(exe)
+
+
 def apply(exe, game: str, changes: dict) -> Report:
     """Set options for one program. `changes` maps an option key to a choice
     key, a number, or DEFAULT to give it back.
@@ -703,27 +729,27 @@ def apply(exe, game: str, changes: dict) -> Report:
         return out
     with _lock:
         held = ledger.held(KIND, exe)       # Unreadable stops here, before any write
-        with backend.open() as session:
-            profile, values = _read(session, exe)
-            now = _own_settings(values)
-            todo: dict[int, object] = {}
-            for ids in want.values():
-                for i, v in ids.items():
-                    if not _is(values, i, v):
-                        todo[i] = v
-            if todo:
-                out.backup = _backup(session)
-                items = {}
-                for i, v in todo.items():
-                    was = ledger.before(now.get(i, ledger.ABSENT), held.get(_name(i)))
-                    items[_name(i)] = {"was": was, "wrote": v}
-                if profile is None and any(v != ledger.ABSENT for v in todo.values()):
-                    profile = _create(session, exe, game, items)
-                else:
-                    ledger.hold(KIND, exe, game, items)
-                if profile is not None:
-                    _write(session, profile, want, todo, now, out)
-                session.save()
+        items: dict[str, dict] = {}
+        try:
+            with backend.open() as session:
+                profile, values = _read(session, exe)
+                now = _own_settings(values)
+                todo = {i: v for ids in want.values() for i, v in ids.items() if not _is(values, i, v)}
+                if todo:
+                    out.backup = _backup(session)
+                    for i, v in todo.items():
+                        rec = held.get(_name(i))
+                        items[_name(i)] = ledger.replacing(_held_now(values, i, rec), v, rec)
+                    if profile is None and any(v != ledger.ABSENT for v in todo.values()):
+                        profile = _create(session, exe, game, items)
+                    else:
+                        ledger.hold(KIND, exe, game, items)
+                    if profile is not None:
+                        _write(session, profile, want, todo, now, out)
+                    session.save()
+        except DriverError:
+            _refused(exe, items)
+            raise
         out.profile, after = _verify(exe)
         for key, ids in want.items():
             if key in out.failed:
@@ -735,6 +761,7 @@ def apply(exe, game: str, changes: dict) -> Report:
         # A setting that is back to what it was, or that never went in, is
         # no longer held.
         rest = ledger.held(KIND, exe)
+        ledger.confirm(KIND, exe, {n: _held_now(after, int(n, 16), r) for n, r in rest.items() if n != PROFILE})
         back = [n for n, r in rest.items() if n != PROFILE
                 and _is(after, int(n, 16), r.get("was"))]
         if back:
@@ -799,19 +826,19 @@ def restore(exe) -> tuple[int, int]:
         held = ledger.held(KIND, exe)
         items = {n: r for n, r in held.items() if n != PROFILE}
         back = kept = 0
-        touched = False
         if items:
             with backend.open() as session:
                 profile, values = _read(session, exe)
                 now = _own_settings(values)
+                tried = []
                 for n, rec in items.items():
                     i = int(n, 16)
-                    have = now.get(i, ledger.ABSENT)
+                    have = _held_now(values, i, rec)
                     was = rec.get("was", ledger.ABSENT)
-                    if have == was:
+                    if have == was or was == ledger.ABSENT and i not in now:
                         back += 1
                         continue
-                    if profile is None or have != rec.get("wrote"):
+                    if profile is None or not ledger.ours(have, rec):
                         kept += 1
                         continue
                     if was == ledger.ABSENT:
@@ -819,13 +846,11 @@ def restore(exe) -> tuple[int, int]:
                     else:
                         session.set(profile, i, int(was))
                     back += 1
-                    touched = True
-                if touched:
+                    tried.append(n)
+                if tried:
                     session.save()
-            after = _own_settings(_verify(exe)[1])
-            stuck = [n for n, r in items.items()
-                     if after.get(int(n, 16), ledger.ABSENT) == r.get("wrote")
-                     and r.get("wrote") != r.get("was", ledger.ABSENT)]
+            after = _verify(exe)[1]
+            stuck = [n for n in tried if not _is(after, int(n, 16), items[n].get("was", ledger.ABSENT))]
             if stuck:
                 raise DriverError(f"{len(stuck)} driver settings did not go back")
             ledger.release(KIND, exe, list(items))

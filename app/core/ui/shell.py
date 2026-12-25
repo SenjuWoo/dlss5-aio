@@ -188,6 +188,7 @@ class Shell:
         self.scrolls: dict[str, float] = {}     # page -> where it was left
         self.busy_stop = None
         self.ring = None              # the control the keyboard is on: (kit, tag, its name)
+        self._ring_near = ""          # the row it was in, when that control went away
         self._resize_job = None
         self._dpi_job = None
         self._dpi = win.window_dpi(root)
@@ -512,15 +513,20 @@ class Shell:
         elif self.ring and (self.ring[0], self.ring[1]) in stops:
             at = stops.index((self.ring[0], self.ring[1]))
         else:
-            # from the page first, where the work is
-            at = next((i for i, (k, _t) in enumerate(stops) if k is self.kit), 0) - (1 if step > 0 else 0)
+            # from the row whose control went away, else from the page, where the work is
+            at = next((i for i, (k, tag) in enumerate(stops)
+                       if self._ring_near and self._ring_name(k, tag)[2] == self._ring_near), None)
+            if at is None:
+                at = next((i for i, (k, _t) in enumerate(stops) if k is self.kit), 0)
+            at -= 1 if step > 0 else 0
         self._ring_on(*stops[(at + step) % len(stops)])
         return "break"
 
     def _ring_on(self, kit, tag: str) -> None:
         self._ring_off()
-        name = kit.registry.get(tag, ("", ""))
-        nth = [t for t in kit.stops() if kit.registry.get(t, ("", "")) == name].index(tag)
+        name = self._ring_name(kit, tag)
+        nth = [t for t in kit.stops() if self._ring_name(kit, t) == name].index(tag)
+        self._ring_near = ""
         self.ring = (kit, tag, name, nth)
         if kit is self.kit:
             box = self.content.bbox(tag)
@@ -529,6 +535,14 @@ class Shell:
             if box and (box[1] < top + T.px(8) or box[3] > top + view - T.px(8)):
                 self.scroll_to(max(0, box[1] - view / 3))
         kit.ring(tag)
+
+    @staticmethod
+    def _ring_name(kit, tag: str) -> tuple:
+        """What a control is, and the row it belongs to on a page that names
+        its rows (a `place_` tag): the same words in the next row are another
+        game's, and Enter there would act on that one."""
+        place = next((x for i in kit.c.find_withtag(tag)[:1] for x in kit.c.gettags(i) if x.startswith("place_")), "")
+        return (*kit.registry.get(tag, ("", "")), place)
 
     def _ring_off(self) -> None:
         if self.ring is not None:
@@ -541,9 +555,10 @@ class Shell:
             return
         kit, tag, name, nth = self.ring
         if not self.content.find_withtag(tag):
-            same = [t for t in kit.stops() if kit.registry.get(t, ("", "")) == name]
+            same = [t for t in kit.stops() if self._ring_name(kit, t) == name]
             if not same:
                 self._ring_off()
+                self._ring_near = name[2]
                 return
             tag = same[min(nth, len(same) - 1)]
             self.ring = (kit, tag, name, nth)

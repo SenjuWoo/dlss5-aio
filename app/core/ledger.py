@@ -150,12 +150,42 @@ def release(kind: str, target, names) -> None:
         _save(data)
 
 
+def ours(now, record: dict | None) -> bool:
+    """Is `now` what this tool wrote? Also the write before the last one,
+    which stays when the last was refused or never came to be."""
+    return record is not None and (now == record.get("wrote") or "over" in record and now == record["over"])
+
+
 def before(now, record: dict | None):
     """The value to call "before this tool": the first one it replaced while
     its own write is still in place, else what is there now."""
-    if record is not None and now == record.get("wrote"):
-        return record.get("was", ABSENT)
-    return now
+    return record.get("was", ABSENT) if ours(now, record) else now
+
+
+def replacing(now, wrote, record: dict | None) -> dict:
+    """The record for writing `wrote` where `now` is: to be held before the
+    write, and confirmed after it."""
+    out = {"was": before(now, record), "wrote": wrote}
+    if ours(now, record):
+        out["over"] = now
+    return out
+
+
+def confirm(kind: str, target, now: dict) -> None:
+    """What is there after a write, by name: each record then says what this
+    tool left there, whether the write went in or not."""
+    with prefs.mutation_lock():
+        have, fixed = held(kind, target), {}
+        for name, value in now.items():
+            rec = have.get(name)
+            if rec is None or "over" not in rec:
+                continue
+            over = rec.pop("over")
+            if value != rec.get("wrote") and value == over:
+                rec["wrote"] = over
+            fixed[name] = rec
+        if fixed:
+            hold(kind, target, "", fixed)
 
 
 # -------------------------------------------------------------- the history

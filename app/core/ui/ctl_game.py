@@ -27,7 +27,7 @@ import webbrowser
 from pathlib import Path
 
 from .. import (amdnr, anticheat, autopilot, autotune, benchmark, community, components, diagnose, dlss, dlssupdate,
-                feedcfg, games, gpu, gpupref, installer, log, net, optiscaler, pe, prefs, probe, profiles,
+                feedcfg, gamelock, games, gpu, gpupref, installer, log, net, optiscaler, pe, prefs, probe, profiles,
                 reengine, reshade_ini, setcode, sources, update, watch, wincrash)
 from .. import i18n
 from .. import mfg as _mfg
@@ -1636,7 +1636,7 @@ class GameControl:
                     on_prog=lambda p, m: self.q.put(("prog", (p, m))),
                     on_log=lambda t: self.q.put(("log", t)))
                 self.q.put(("installed", (g, rep, route)))
-            except installer.InstallError as e:
+            except (installer.InstallError, *gamelock.REFUSALS) as e:
                 self.q.put(("fail", (g, str(e))))
             except Exception as e:
                 log.exception("installing", e)
@@ -1896,7 +1896,7 @@ class GameControl:
                     log=lambda t, kind="": self.q.put(("log", (t, kind))),
                     stop=lambda: self._auto_stop)
                 self.q.put(("autopilot", (g, autopilot.run(g, opt, routes, hooks), pass_plan, offered)))
-            except installer.InstallError as e:
+            except (installer.InstallError, *gamelock.REFUSALS) as e:
                 self.q.put(("autofail", (g, str(e), pass_plan, offered)))
             except Exception:
                 log.exception("the autopilot pass")
@@ -1987,7 +1987,7 @@ class GameControl:
         def work():
             try:
                 self.q.put(("removed", (g, installer.uninstall(g, on_log=lambda t: self.q.put(("log", t))))))
-            except (installer.InstallError, sources.RateLimited, sources.Unavailable) as e:
+            except (installer.InstallError, sources.RateLimited, sources.Unavailable, *gamelock.REFUSALS) as e:
                 self.q.put(("fail", (g, str(e))))
             except Exception:
                 log.exception("uninstalling")
@@ -3756,7 +3756,7 @@ class GameControl:
                     self.q.put(("recorded", (g, {"manifest": man, "installed_opt": opt,
                                                  "model": _model_beside(g, man)})))
                 self.q.put(("installed", (g, rep, opt.path if opt is not None else route)))
-            except installer.InstallError as e:
+            except (installer.InstallError, *gamelock.REFUSALS) as e:
                 self.q.put(("fail", (g, str(e))))
             except Exception as e:
                 log.exception(kind, e)

@@ -15,6 +15,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from collections import Counter, namedtuple
 from contextlib import contextmanager
@@ -437,6 +438,128 @@ class DamagedBackups(Updater):
         self.assertEqual(du.load_record(g)[0]["original_sha256"], net.sha256(bak))
 
 
+class PatchedGame(Updater):
+    """The game was updated after its DLSS files were."""
+    LATER = "310.12.0"
+
+    def patched(self, g, p: Path) -> bytes:
+        p.write_bytes(dll(self.LATER, size=9100) + b"of the update")
+        with g.exe.open("ab") as f:
+            f.write(b"updated")
+        return p.read_bytes()
+
+    def names(self) -> list[str]:
+        return sorted(p.name.split("-1")[0] for p in self.root.iterdir() if p.name.startswith("nvngx"))
+
+    def test_the_file_the_update_brought_stays(self):
+        g, p = self.game(), self.own(tag=b"first")
+        first = p.read_bytes()
+        self.assertTrue(self.update(g).ok)
+        now = self.patched(g, p)
+        rep = du.restore(g)
+        self.assertEqual((rep.ok, rep.done, rep.kept, len(rep.notes)), (True, [], 1, 1))
+        self.assertIn("the game's own update brought the 310.12.0", rep.notes[0])
+        self.assertEqual(p.read_bytes(), now)
+        kept, = self.root.glob(f"*{du.DISPLACED_SUFFIX}-*")
+        self.assertEqual((kept.read_bytes(), du.load_record(g), du._ours(p).exists()), (first, [], False))
+        self.assertEqual((du.restore(g).kept, p.read_bytes()), (0, now))
+
+    def test_without_an_update_of_the_game_it_is_somebody_elses(self):
+        g, p = self.game(), self.own(tag=b"first")
+        first = p.read_bytes()
+        self.assertTrue(self.update(g).ok)
+        p.write_bytes(dll(self.LATER, size=9100) + b"by hand")
+        rep = du.restore(g)
+        self.assertEqual((rep.kept, p.read_bytes()), (0, first), rep.notes)
+
+    def test_a_record_from_before_goes_by_its_date(self):
+        for newer in (True, False):
+            with self.subTest(newer=newer):
+                g, p = self.game(), self.own(tag=b"first")
+                first = p.read_bytes()
+                self.assertTrue(self.update(g).ok)
+                rows = du.load_record(g)
+                del rows[0]["exe"]
+                du._save_record(g, rows)
+                now = self.patched(g, p)
+                os.utime(g.exe, (time.time(), rows[0]["at"] + (3600 if newer else -3600)))
+                du.restore(g)
+                self.assertEqual(p.read_bytes(), now if newer else first)
+
+    def test_the_next_update_backs_up_what_the_game_brought(self):
+        g, p = self.game(), self.own(tag=b"first")
+        self.assertTrue(self.update(g).ok)
+        now = self.patched(g, p)
+        self.assertTrue(self.update(g, version="310.13.0").ok)
+        self.assertEqual(du._ours(p).read_bytes(), now)
+        rep = du.restore(g)
+        self.assertEqual((rep.kept, p.read_bytes()), (0, now), rep.error)
+
+    def test_the_program_on_the_record_must_lie_in_the_game(self):
+        g, p = self.game(), self.own()
+        self.assertTrue(self.update(g).ok)
+        self.patched(g, p)
+        for exe in (["../other.exe", 1, 1], [r"\\server\share\x.exe", 1, 1], "Game.exe", [1, 2, 3], ["Game.exe", 1]):
+            rows = du.load_record(g)
+            rows[0]["exe"] = exe
+            du._save_record(g, rows)
+            with self.subTest(str(exe)):
+                self.assertFalse(du._game_updated(g, du.load_record(g)[0]) and isinstance(exe, list) and len(exe) == 3)
+
+
+class StoppedUpdate(Updater):
+    """The process ended in the middle: what is there belongs to somebody."""
+
+    def test_on_either_side_of_the_swap_a_restore_leaves_nothing_of_ours(self):
+        real = installer._atomic_copy
+        for before in (True, False):
+            for second in (False, True):
+                with self.subTest(before=before, second=second):
+                    g, p = self.game(), self.own(tag=b"first")
+                    first = p.read_bytes()
+                    if second:
+                        self.assertTrue(self.update(g, version="310.8.0").ok)
+
+                    def dying(src, dst, p=p, before=before):
+                        if Path(dst) == p:
+                            if not before:
+                                real(src, dst)
+                            raise KeyboardInterrupt
+                        real(src, dst)
+                    with patch.object(installer, "_atomic_copy", dying), self.assertRaises(KeyboardInterrupt):
+                        self.update(g)
+                    self.assertEqual(len(du.load_record(g)), 1)
+                    self.assertTrue(du.restore(g).ok)
+                    self.assertEqual(p.read_bytes(), first)
+                    self.assertEqual([x.name for x in self.root.iterdir() if x.name.startswith("nvngx")], [p.name])
+
+    def test_staged_copies_are_swept(self):
+        g, p = self.game(), self.own("bin/x64/nvngx_dlss.dll")
+        for undo in (False, True):
+            with self.subTest(undo=undo):
+                if undo:
+                    self.assertTrue(self.update(g).ok)
+                part = p.with_name(p.name + ".x1.aio-part")
+                part.write_bytes(b"half a file")
+                self.assertTrue((du.restore(g) if undo else self.update(g)).ok)
+                self.assertFalse(part.exists())
+
+    def test_a_refused_swap_leaves_the_record_as_it_was(self):
+        g, p = self.game(), self.own()
+        real = installer._atomic_copy
+        for first in (True, False):
+            rows = du.load_record(g)
+
+            def refused(src, dst):
+                if Path(dst) == p:
+                    raise PermissionError(13, "in use")
+                real(src, dst)
+            with self.subTest(first=first), patch.object(installer, "_atomic_copy", refused):
+                self.assertEqual(self.update(g, version="310.10.0").refused, du.R_READONLY)
+                self.assertEqual(du.load_record(g), rows)
+            self.update(g)
+
+
 class FullDrive(Updater):
     def test_too_little_room_is_said_before_the_download(self):
         g, p = self.game(), self.own()
@@ -648,7 +771,7 @@ class RememberedHashes(Updater):
 
     def age(self):
         for p in self.root.iterdir():
-            if p.is_file():
+            if p.is_file() and p.suffix != ".exe":      # another date there is an update of the game
                 st = p.stat()
                 os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns - 3600 * 10**9))
 
@@ -711,7 +834,7 @@ class RememberedHashes(Updater):
         changed = p.read_bytes()
         self.assertEqual(self.entry(g).state, du.UPDATED, "the list cannot see it")
         rep = du.restore(g)
-        self.assertEqual(pe.file_version(p), self.OLD)
+        self.assertEqual(pe.file_version(p), self.OLD, (rep.error, rep.notes))
         kept, = self.root.glob(f"*{du.DISPLACED_SUFFIX}-*")
         self.assertEqual(kept.read_bytes(), changed, rep.notes)
 

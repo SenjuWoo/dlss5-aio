@@ -898,8 +898,7 @@ def install(exe_dir: Path, proxy: str = DEFAULT_PROXY, dl=None, log=None,
         # OptiScaler.dll has to carry whatever name the game will load.
         rel = proxy if member == MAIN_DLL else member
         target = exe_dir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if writer is None:
+        if writer is None:          # either way the folder is made after its file is on the record
             installer._copy(src, target, report, exe_dir)
         else:
             writer(src, target)

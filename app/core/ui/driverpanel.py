@@ -182,6 +182,7 @@ class DriverPanel:
         a = self.page.app
         now = state.choice
         elsewhere = state.nvidia or state.everywhere
+        elsewhere = t("drv.own_value") if elsewhere == "custom" else elsewhere and choice_label(option, elsewhere)
         note = why
         if not note and now == nvprofile.DEFAULT and elsewhere:
             note = t("drv.by_nvidia", value=elsewhere) if state.nvidia else t("drv.by_global", value=elsewhere)

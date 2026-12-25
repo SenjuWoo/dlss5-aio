@@ -116,6 +116,14 @@ class Case(unittest.TestCase):
         return self.driver.profiles[name]["mine"]
 
 
+class Names(unittest.TestCase):
+    def test_a_path_with_an_emoji_reaches_the_driver(self):
+        for path in ("Games/\U0001f3ae Arcade/Game.exe", "Games/Plain/Game.exe"):
+            held = nv._wide(path)
+            self.assertEqual((held.value, len(held)), (path, 2048))
+        self.assertEqual(len(nv._wide("\U0001f3ae" * 3000).value.encode("utf-16-le")) // 2, 2046)
+
+
 class Options(unittest.TestCase):
     def test_no_setting_belongs_to_two_options(self):
         seen = {}
@@ -235,15 +243,13 @@ class Writing(Case):
         self.assertEqual((rep.done, list(rep.failed)), ([], ["smooth_motion"]))
         self.assertEqual(ledger.targets(nv.KIND), [])
 
-    def test_refused_save_changes_nothing_and_undo_writes_nothing(self):
+    def test_refused_save_changes_nothing_and_records_nothing(self):
         self.driver.profile("Fixture", ["game.exe"], mine={nv.POWER: 5})
         self.driver.fail_save = True
         with self.assertRaises(nv.NeedsAdmin):
             nv.apply(EXE, "Fixture", {"power": "max"})
         self.driver.fail_save = False
-        saves = self.driver.saves
-        self.assertEqual(nv.restore(EXE), (1, 0))
-        self.assertEqual(self.driver.saves, saves)
+        self.assertEqual((nv.changed(), nv.restore(EXE)), ([], (0, 0)))
         self.assertEqual(self.mine(), {nv.POWER: 5})
 
     def test_nvidias_own_value_counts_as_set(self):
@@ -274,11 +280,40 @@ class Writing(Case):
         rep = nv.apply(EXE, "x", {"fps_cap": 5, "sr_mode": "nope", "zz": "1"})
         self.assertEqual(sorted(rep.failed), ["fps_cap", "sr_mode", "zz"])
 
+    def test_the_persons_value_comes_back_after_the_one_nvidia_ships(self):
+        """The driver calls a value equal to NVIDIA's own NVIDIA's, not ours."""
+        shipped = next(c for c in nv.BY_KEY["filtering"].choices if c.key == "quality").ids[nv.FILTERING]
+        profile = self.driver.profile("Fixture", ["game.exe"], mine={nv.FILTERING: 10}, shipped={nv.FILTERING: shipped})
+        self.assertEqual(nv.apply(EXE, "Fixture", {"filtering": "quality"}).done, ["filtering"])
+        self.assertEqual(nv.read(EXE).lost, [])
+        nv.apply(EXE, "Fixture", {"filtering": "high"})
+        nv.apply(EXE, "Fixture", {"filtering": "quality"})
+        self.assertEqual(nv.restore(EXE), (1, 0))
+        self.assertEqual((profile or self.driver.profiles["Fixture"])["mine"], {nv.FILTERING: 10})
+
+    def test_a_second_write_that_is_refused_leaves_the_first_one_ours(self):
+        self.driver.profile("Fixture", ["game.exe"])
+        for way in ("save", "setting"):
+            with self.subTest(way):
+                nv.apply(EXE, "Fixture", {"power": "max"})
+                if way == "save":
+                    self.driver.fail_save = True
+                    with self.assertRaises(nv.DriverError):
+                        nv.apply(EXE, "Fixture", {"power": "normal"})
+                else:
+                    self.driver.refuses[nv.POWER] = -1
+                    self.assertEqual(list(nv.apply(EXE, "Fixture", {"power": "normal"}).failed), ["power"])
+                self.driver.fail_save = False
+                self.driver.refuses.clear()
+                self.assertTrue(nv.read(EXE).states["power"].ours)
+                self.assertEqual(nv.restore(EXE), (1, 0))
+                self.assertEqual((self.driver.profiles["Fixture"]["mine"], nv.changed()), ({}, []))
+
     def test_inherited_value_is_shown_but_not_called_the_games(self):
         self.driver.profile("Fixture", ["game.exe"])
         self.driver.everywhere[nv.POWER] = 1
         state = nv.read(EXE).states["power"]
-        self.assertEqual((state.choice, state.everywhere), (nv.DEFAULT, "Maximum performance"))
+        self.assertEqual((state.choice, state.everywhere), (nv.DEFAULT, "max"))
 
 
 class Ledger(Case):

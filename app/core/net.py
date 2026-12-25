@@ -708,8 +708,7 @@ def _transfer(url: str, dest: Path, progress, attempts: int, max_bytes: int, che
                     f"{name}: the secure connection kept breaking ({e}). "
                     f"Something is sitting between this PC and {_host(url)} - an "
                     f"antivirus with HTTPS/SSL scanning, a VPN or a proxy. "
-                    f"Turn that off (or exclude this tool) and try again; the "
-                    f"download resumes where it stopped.") from e
+                    f"Turn that off (or exclude this tool) and try again.") from e
             time.sleep(1.5 * (attempt + 1))
         except Exception as e:                   # network hiccup - retry
             if is_disk_full(e):

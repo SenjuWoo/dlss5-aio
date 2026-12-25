@@ -165,6 +165,7 @@ class Report:
     error: str = ""
     refused: str = ""             # one of the R_ kinds when nothing was tried
     freed: int = 0                # bytes free_redundant_backups gave back
+    kept: int = 0                 # newer files of the game's own that a restore left in place
 
     @property
     def ok(self) -> bool:
@@ -416,7 +417,30 @@ def load_record(g) -> list[dict]:
                     "written": str(e.get("written") or ""), "size": size,
                     "label": str(e.get("label") or ""), "at": e.get("at") or 0,
                     "sha256": _hash_text(e.get("sha256"))})
+        if _hash_text(e.get("over")):
+            out[-1]["over"] = _hash_text(e["over"])
+        exe = e.get("exe")
+        if isinstance(exe, list) and [type(x) for x in exe] == [str, int, int]:
+            out[-1]["exe"] = exe
     return out
+
+
+def _stamp(g) -> dict:
+    """{"exe": [name, size, date]}: the game's program as it is now."""
+    now = installer._exe_stamp(g.exe)
+    return {"exe": [_rel(Path(g.folder), Path(g.exe)), *now]} if now else {}
+
+
+def _game_updated(g, r: dict) -> bool:
+    """Was the game updated since this file was written? The program recorded
+    then is not the same any more; without one on the record (before 3.0) it
+    is newer than the record."""
+    name, *then = r.get("exe") or ("", "record", r.get("at"))
+    try:
+        exe = net.inside(Path(g.folder), name) if name else g.exe
+    except (net.OutsideError, OSError):
+        return False
+    return bool(then[1]) and installer._exe_changed({"exe_stamp": then}, exe)
 
 
 def _hash_text(value) -> str:
@@ -457,7 +481,10 @@ def _written_here(p: Path, r: dict, digest=None) -> bool:
 
 
 def _matches(p: Path, version: str, r: dict, digest=None) -> bool:
-    """Is the file on disk still what this module wrote?"""
+    """Is the file on disk still what this module wrote? While one build
+    takes the place of another (`over`), either is."""
+    if r.get("over") and _is(p, r["over"], digest):
+        return True
     if not r.get("written") or not version:
         return False
     if _ver(version) != _ver(r["written"]):
@@ -800,14 +827,21 @@ def _hold_key(g) -> str:
     return os.path.normcase(str(getattr(g, "folder", "") or ""))
 
 
-def held(g) -> bool:
+def holds() -> set[str]:
+    """Every game marked "keep its own", for a page that asks about all."""
+    try:
+        return {os.path.normcase(str(x)) for x in (prefs.get("dlss_hold") or []) if isinstance(x, str)}
+    except Exception:
+        return set()
+
+
+def held(g, among: set[str] | None = None) -> bool:
     """Did the person mark this game "keep its own"? Then "update all" leaves
     it out, and updating it by hand asks first - whatever detection says. The
     answer to #856: Black Ops 7 was updated by "update all", and the only
     protection was a name the tool did not know."""
     try:
-        return _hold_key(g) in {os.path.normcase(str(x)) for x in
-                                (prefs.get("dlss_hold") or []) if isinstance(x, str)}
+        return _hold_key(g) in (holds() if among is None else among)
     except Exception:
         return False
 
@@ -925,7 +959,7 @@ def _noted(kind: str, words: str = ""):
             rep = function(g, *args, **kwargs)
             if rep.done:
                 n = len(rep.done)
-                said = words or (rep.done[0] if n == 1 else f"{n} DLSS files updated")
+                said = words or (rep.done[0] if n == 1 else f"DLSS files updated: {n}")
                 ledger.note(kind, getattr(g, "name", ""), said, g.exe or g.folder)
             return rep
         return run
@@ -984,6 +1018,8 @@ def settle(g) -> list[str]:
                 # settle still sees the launcher's exact copy, and our build
                 # coming back still reads as ours.
                 keep.append(r)
+                if _game_updated(g, r):
+                    continue          # restore and update both know what to do with it
                 said.append(f"{name}: changed to {v or 'another build'} since the update; "
                             f"restore original still puts the game's own {old} back")
         else:
@@ -1069,9 +1105,24 @@ def free_redundant_backups(g) -> Report:
     return rep
 
 
+def _sweep(g, paths) -> None:
+    """Delete the staged copies a stopped update or restore left. Under the
+    game's lock nobody is writing one now."""
+    folder = Path(g.folder)
+    installer.sweep_staged({folder, *(p.parent for p in paths)}, folder)
+
+
 def _copy_whole(src: Path, dst: Path) -> None:
     # Unique staging names cannot overwrite an old file or follow a planted .part link.
     installer._atomic_copy(src, dst)
+
+
+def _keep_record(g, rows: list[dict]) -> None:
+    try:
+        _save_record(g, rows)
+    except OSError as ex:
+        # The backup beside the file still makes it restorable (scan adopts it).
+        log.write(f"dlss update record not written: {ex}", "warn")
 
 
 def _replace_one(g, e: Entry, build: dict, progress) -> str:
@@ -1111,7 +1162,7 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
             or net.sha256(e.path) != before or _install_backup(e.path) is not None):
         raise _Stop(f"{e.name} changed while the update was downloading ({e.version or '?'} -> "
                     f"{now or 'gone'}). Nothing was changed; check again.")
-    rows = load_record(g)
+    rows, earlier = load_record(g), load_record(g)
     r = _find(rows, e.rel)
     bak = _ours(e.path)
     made, aside = False, None
@@ -1166,7 +1217,17 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
     else:
         # A backup of the game's own is there, and the file is not a build
         # this module wrote (the record is gone, or the file changed since).
-        if not _same_build(e.path, bak):
+        if r is not None and _game_updated(g, r) and not _same_build(e.path, bak):
+            # the game's own update brought it: now this one is the original
+            try:
+                older = _set_aside(bak, DISPLACED_SUFFIX, runtime=e.path)
+                _copy_whole(e.path, bak)
+            except OSError as ex:
+                raise _Stop(f"the game's own {e.name} could not be backed up ({ex}); nothing was changed.",
+                            R_READONLY) from ex
+            made = True
+            log.write(f"dlss update: {older.name} is the {e.name} this game had before it was updated")
+        elif not _same_build(e.path, bak):
             try:
                 aside = _set_aside(e.path, DISPLACED_SUFFIX)
             except OSError as ex:
@@ -1176,9 +1237,16 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
             r = {"path": e.rel, "family": e.family}
             rows.append(r)
         r.update(original=pe.file_version(bak), original_sha256=net.sha256(bak))
+    was = e.version
+    r.update(written=pe.file_version(Path(got)) or _number(build["label"]), size=_size(Path(got)),
+             label=build["label"], at=round(time.time()), sha256=net.sha256(Path(got)), **_stamp(g))
+    # Both sides of the swap are on the record before it: stopped in between,
+    # the next look tells by the bytes which one is there.
+    _keep_record(g, rows if not mine else [dict(x, over=before) if x is r else x for x in rows])
     try:
         _copy_whole(Path(got), e.path)
     except OSError as ex:
+        _keep_record(g, earlier)
         if aside is not None:
             try:
                 os.replace(aside, e.path)
@@ -1194,18 +1262,8 @@ def _replace_one(g, e: Entry, build: dict, progress) -> str:
         raise _Stop(f"Windows refused to replace {e.path} ({ex.strerror or ex}). Nothing was changed. "
                     f"Close the game and its launcher; a read-only file needs its attribute cleared.",
                     R_READONLY) from ex
-    was = e.version
-    try:
-        digest = net.sha256(e.path)
-    except OSError:
-        digest = ""
-    r.update(written=pe.file_version(e.path) or _number(build["label"]), size=_size(e.path),
-             label=build["label"], at=round(time.time()), sha256=digest)
-    try:
-        _save_record(g, rows)
-    except OSError as ex:
-        # The backup beside it still makes it restorable (scan adopts it).
-        log.write(f"dlss update record not written: {ex}", "warn")
+    if mine:
+        _keep_record(g, rows)
     line = f"{LABEL[e.family]}  {was or '?'} -> {r['written']}"
     return line + (f" (the file that was there is kept as {aside.name})" if aside is not None else "")
 
@@ -1227,6 +1285,7 @@ def update(g, families=None, build: str | None = None, allow_anticheat: bool = F
         return rep
     rep.notes += settle(g)
     entries = [e for e in scan(g) if families is None or e.family in families]
+    _sweep(g, [e.path for e in entries])
     # not in the scan, which takes what it cannot read for another program's
     shut = sorted({p.name for p in _candidates(g, False) if _in_use(p)
                    and (families is None or FAMILY_OF[p.name.lower()] in families)})
@@ -1325,6 +1384,9 @@ def restore(g, families=None) -> Report:
     back.
     """
     rep = Report()
+    known = _backed_up(g, load_record(g))
+    if known:
+        _sweep(g, known)
     rep.notes += settle(g)
     rows = load_record(g)
     folder = Path(g.folder)
@@ -1403,6 +1465,18 @@ def restore(g, families=None) -> Report:
             else:
                 rep.notes.append(f"{label}: {p.name} and its backup are both gone. Verify the game's files in "
                                  f"its launcher to get it back.")
+        elif (p.exists() and r is not None and _game_updated(g, r) and not _same_build(p, bak)
+              and not _matches(p, pe.file_version(p), r)):
+            # the one that belongs to the game as it is now
+            old = r["original"] or pe.file_version(bak) or "file"
+            try:
+                kept = _set_aside(bak, DISPLACED_SUFFIX, runtime=p)
+            except OSError as ex:
+                rep.error = f"Windows refused to move {bak} ({ex.strerror or ex}). Nothing was changed."
+                break
+            rep.kept += 1
+            rep.notes.append(f"{label}: the game's own update brought the {pe.file_version(p) or 'file'} that is there, "
+                             f"so it stays. The {old} from before is kept as {kept.name}")
         else:
             was = pe.file_version(p) if p.exists() else ""
             aside = None

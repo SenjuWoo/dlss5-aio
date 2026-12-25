@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 import webbrowser
 
-from .. import anticheat, gamelock, installer, log, net, remixdl, remixlist
+from .. import anticheat, gamelock, installer, ledger, log, net, remixdl, remixlist
 from ..i18n import t, t_or, tn
 from . import theme as T
 from .shell import Page, LiveText
@@ -211,16 +211,16 @@ class RemixPage(Page):
             mod, note = self.said(m)
             c.create_text(tx + T.px(18), ty + T.px(46), text=T.fit(mod, T.mono(9), tw - T.px(36)), font=T.mono(9),
                           fill=T.MUTED, anchor="w", tags=tags)
+            said = T.fit(note, T.mono(8), tw - T.px(36))
             if note:
-                c.create_text(tx + T.px(18), ty + T.px(66), text=T.fit(note, T.mono(8), tw - T.px(36)),
-                              font=T.mono(8), fill=T.DIM, anchor="w", tags=tags)
+                c.create_text(tx + T.px(18), ty + T.px(66), text=said, font=T.mono(8), fill=T.DIM, anchor="w", tags=tags)
             arrow = k.glyph(tx + tw - T.px(22), ty + T.px(24), "link", T.DIM, 10, tags=tags)
             k.registry[tag] = ("link", m.game)
             k.hover(tag, lambda b=box, n=name, ar=arrow: (c.itemconfigure(b, fill=T.SURF2),
                                                           c.itemconfigure(ar, fill=T.AMBER)),
                     lambda b=box, n=name, ar=arrow: (c.itemconfigure(b, fill=T.SURF),
                                                      c.itemconfigure(ar, fill=T.DIM)))
-            k.tip(tag, t("remix.tile_tip"))
+            k.tip(tag, t("remix.tile_tip") if said == note else f"{note}\n\n{t('remix.tile_tip')}")
             k.on_click(tag, lambda u=m.url: webbrowser.open(u))
         rows = (len(mods) + cols - 1) // cols
         return y + rows * (th + gap) + T.px(8)
@@ -284,9 +284,10 @@ class RemixPage(Page):
             try:
                 written = remixdl.install(mod.url, game.install_dir,
                                           log=lambda t: a.q.put(("log", (t.strip(), ""))), progress=prog)
+                ledger.note("install", game.name, f"RTX Remix mod installed ({mod.mod})", game.exe or game.folder)
                 a.q.put(("log", (f"{mod.game}: installed, {len(written)} files", "ok")))
                 a.q.put(("remixed", (mod, True, LiveText(lambda: tn("remix.installed", len(written), game=mod.game)))))
-            except (remixdl.NotAModError, gamelock.GameFolderError) as e:
+            except (remixdl.NotAModError, *gamelock.REFUSALS) as e:
                 a.q.put(("remixed", (mod, False, f"{mod.game}: {e}")))
             except Exception as e:
                 log.exception("fetching a remix mod")
@@ -323,14 +324,22 @@ class RemixPage(Page):
         def work():
             try:
                 gone = remixdl.remove(game.install_dir, log=lambda t: a.q.put(("log", (t.strip(), ""))))
+                ledger.note("undo", game.name, "RTX Remix mod removed", game.exe or game.folder)
                 a.q.put(("log", (f"{mod.game}: the mod is out, {len(gone)} files", "ok")))
                 a.q.put(("remixed", (mod, True, LiveText(lambda: tn("remix.removed", len(gone), game=mod.game)))))
-            except (remixdl.NotAModError, gamelock.GameFolderError) as e:
+            except (remixdl.NotAModError, *gamelock.REFUSALS) as e:
                 a.q.put(("remixed", (mod, False, f"{mod.game}: {e}")))
             except Exception as e:
                 log.exception("removing a remix mod")
                 a.q.put(("remixed", (mod, False, f"{mod.game}: {type(e).__name__}: {e}")))
         threading.Thread(target=work, daemon=True).start()
+
+    def mod_removed(self, game) -> None:
+        """My PC took a mod out: its row offers the install again."""
+        self._ours = {k: v for k, v in self._ours.items() if k != str(game.install_dir)}
+        for g, m in remixlist.for_library(self.app.all_games):
+            if g is game or str(g.install_dir) == str(game.install_dir):
+                self.state.pop(m.url, None)
 
     def done(self, payload):
         mod, ok, text = payload

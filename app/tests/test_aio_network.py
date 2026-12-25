@@ -353,17 +353,14 @@ class NetworkBoundaries(unittest.TestCase):
         game = self.game()
         self.remix_record(game, original=b"original")
         (game / "d3d9.dll").write_bytes(b"personal edit")
-        with self.assertRaisesRegex(remixdl.NotAModError, "Recovery incomplete"):
-            remixdl.remove(game)
-        self.assertEqual((game / "d3d9.dll").read_bytes(), b"personal edit")
-        self.assertTrue((game / remixdl.RECORD).is_file())
-        (game / "d3d9.dll").write_bytes(b"installed")
         with patch.object(remixdl, "_copy", side_effect=OSError("locked")):
             with self.assertRaisesRegex(remixdl.NotAModError, "Recovery incomplete"):
                 remixdl.remove(game)
         self.assertTrue((game / remixdl.RECORD).is_file())
+        self.assertEqual((game / "d3d9.dll").read_bytes(), b"personal edit")
         remixdl.remove(game)
         self.assertEqual((game / "d3d9.dll").read_bytes(), b"original")
+        self.assertEqual([p.read_bytes() for p in game.glob("*displaced*")], [b"personal edit"])
         self.assertFalse((game / remixdl.RECORD).exists())
 
     def test_remix_install_is_journaled_and_rolls_back_on_copy_failure(self):

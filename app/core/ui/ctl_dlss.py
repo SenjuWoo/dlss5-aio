@@ -28,7 +28,7 @@ ENGINE_SAYS = ("dlss.eng_running", "dlss.eng_running_why", "dlss.eng_none", "dls
              "dlss.eng_mod", "dlss.eng_tool", "dlss.eng_outside", "dlss.eng_not_that_build", "dlss.eng_over_install",
              "dlss.eng_over_changed", "dlss.eng_under_install", "dlss.eng_no_backup", "dlss.eng_both_gone",
              "dlss.eng_full", "dlss.eng_full_same", "dlss.eng_no_write", "dlss.eng_no_replace",
-             "dlss.eng_no_put_back", "dlss.eng_in_use")
+             "dlss.eng_no_put_back", "dlss.eng_in_use", "dlss.eng_newer")
 
 
 def _first_line(text: str) -> str:
@@ -111,7 +111,7 @@ class DlssControl:
             return []
         return [(b, all(e.version == b for e in mine)) for b in known]
 
-    def dlss_row(self, g) -> dict | None:
+    def dlss_row(self, g, holds: set | None = None) -> dict | None:
         """What the last scan said about this game, with the page's verdicts added."""
         info = (self.dlss_state().get("games") or {}).get(str(g.folder))
         if not isinstance(info, dict) or not info.get("entries"):
@@ -126,7 +126,7 @@ class DlssControl:
                 "builds": self._dlss_builds(entries),
                 "anticheat": str(info.get("anticheat") or ""), "running": str(info.get("running") or ""),
                 "anticheat_found": str(info.get("anticheat_found") or ""),
-                "held": du.held(g), "online": str(info.get("online") or ""),
+                "held": du.held(g, holds), "online": str(info.get("online") or ""),
                 "online_only": bool(info.get("online_only")),
                 "restorable": any(e.backup is not None or e.state == du.UPDATED for e in entries)}
 
@@ -168,7 +168,8 @@ class DlssControl:
         return (not now, not r["behind"], r["g"].name.lower())
 
     def dlss_rows(self) -> list[dict]:
-        rows = [r for r in (self.dlss_row(g) for g in self._dlss_games()) if r is not None]
+        holds = du.holds()
+        rows = [r for r in (self.dlss_row(g, holds) for g in self._dlss_games()) if r is not None]
         # Ordered once per scan, then kept: a row that jumps down the moment
         # its update ends (and again for every game of "update all") loses
         # the person's place. New rows go after the ordered ones.
@@ -176,9 +177,9 @@ class DlssControl:
         rows.sort(key=lambda r: (order.get(str(r["g"].folder), len(order)), self._dlss_rank(r)))
         return rows
 
-    def dlss_todo(self) -> list[dict]:
+    def dlss_todo(self, rows: list | None = None) -> list[dict]:
         """What "update all" takes."""
-        return [r for r in self.dlss_rows() if r["behind"] and not waits(r)]
+        return [r for r in (self.dlss_rows() if rows is None else rows) if r["behind"] and not waits(r)]
 
     def dlss_toggle_hold(self, g) -> None:
         """"keep its own" / "allow updates" on a game's row (#856)."""

@@ -8,6 +8,7 @@ import copy
 import json
 import re
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,7 +18,7 @@ from unittest.mock import patch
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 
 import test_aio_window as base  # noqa: E402
-from core import (anticheat, autopilot, autotune, benchmark, community, components, diagnose, dlss, i18n,  # noqa: E402
+from core import (anticheat, autopilot, autotune, benchmark, community, components, diagnose, dlss, gamelock, i18n,  # noqa: E402
                   installer, nvprofile, optiscaler, probe, profiles, reshade_ini, said, sessioncard, verdicts,
                   wincrash)
 from core.i18n import t  # noqa: E402
@@ -255,11 +256,13 @@ class GamePageTests(unittest.TestCase):
         a = self.app
         for start, slow, action in ((a.preview, (installer, "preview"), "busy.preview"),
                                     (a.check_versions, (components, "check"), "busy.checking")):
-            with self.subTest(action), patch.object(*slow, side_effect=lambda *_a: time.sleep(0.3) or OSError("no")):
+            looked = threading.Event()
+            with self.subTest(action), patch.object(*slow, side_effect=lambda *_a, on=looked: on.wait(10) and OSError("no")):
                 self.shell.toggle_log(False)
                 start()
                 self.assertTrue(self.has(t(action), "button"))
                 self.assertFalse(self.has(t("btn.install_again"), "button"))
+                looked.set()
                 self.assertTrue(self.until(lambda: not a.busy))
             self.assertTrue(self.until(lambda: self.has(t("btn.install_again"), "button")))
 
@@ -461,6 +464,37 @@ class GamePageTests(unittest.TestCase):
             self.assertTrue(self.until(lambda: failed))
         self.app.busy = False
         self.assertEqual(failed[0][1], "A file is in use.")
+
+    def test_a_folder_that_refuses_or_is_busy_is_a_sentence_and_no_crash(self):
+        self.record()
+        self.enter()
+        failed = []
+        for error in (gamelock.GameBusy("Another AIO operation is writing to this game."),
+                      gamelock.GameFolderError("No permission to write into: that folder")):
+            failed.clear()
+            with self.subTest(str(error)), patch.object(self.shell, "ask", return_value=True), \
+                    patch.object(installer, "uninstall", side_effect=error), \
+                    patch.object(self.app, "_on_fail", side_effect=failed.append):
+                self.app.uninstall()
+                self.assertTrue(self.until(lambda: failed))
+            self.app.busy = False
+            self.assertEqual(failed[0][1], str(error))
+
+    def test_back_on_a_game_the_tab_drawn_is_the_tab_it_is_on(self):
+        self.enter()
+        page, drew = self.shell.page, []
+        real = type(page).draw
+
+        def draw(this, width):
+            drew.append(this.tab)
+            return real(this, width)
+        with patch.object(type(page), "draw", draw):
+            page.open_tab("driver")
+            self.shell.show("pc")
+            self.shell.back()
+            self.pump(0.1)
+        self.assertIs(self.shell.page, page)
+        self.assertEqual((drew[-1], page.tab), ("overview", "overview"))
 
     def test_an_uninstall_answers_in_the_window_s_language(self):
         self.record()

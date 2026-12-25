@@ -16,11 +16,11 @@ sys.path[:0] = [str(APP), str(APP / "tests"), str(APP / "_tools")]
 import test_aio_window as window  # noqa: E402
 import ui_shots  # noqa: E402
 from core import dlssupdate as du  # noqa: E402
-from core import community, i18n, installer, prefs, remixlist, reportout, verdicts  # noqa: E402
+from core import community, i18n, installer, ledger, prefs, putback, remixlist, reportout, verdicts  # noqa: E402
 from core.i18n import t, t_in, tn  # noqa: E402
 from core.ui import app as uiapp  # noqa: E402
 from core.said import drawn  # noqa: E402
-from core.ui import ctl_dlss, ctl_library, shell as uishell, theme as T, win  # noqa: E402
+from core.ui import ctl_dlss, ctl_library, ctl_pc, shell as uishell, theme as T, win  # noqa: E402
 
 LONG = "The Lord of the Rings: The Battle for Middle-earth II - The Rise of the Witch-king"
 OTHERS = [code for code in i18n.LANGS if code != "en"]
@@ -329,6 +329,7 @@ class Pages(unittest.TestCase):
         with patch("core.covers.undecided", return_value=True):
             a._asked_online_art = False
             a.ask_online_art()
+        a._crash_shown = False      # a window an earlier test closed may have offered it
         a.offer_crash_report()
         a.set_language("pt-BR")
         said = self.banner()
@@ -472,7 +473,9 @@ class Pages(unittest.TestCase):
         longer prints would come up in English again, and nobody would see it."""
         put_together = {"dlss.eng_mod", "dlss.eng_tool", "dlss.eng_outside", "dlss.eng_full_same", "dlss.eng_no_write"}
         for keys, modules in ((ctl_dlss.ENGINE_SAYS, ("dlssupdate.py",)),
-                              (ctl_library.SCAN_SAYS, ("games.py", "emulators.py"))):
+                              (ctl_library.SCAN_SAYS, ("games.py", "emulators.py")),
+                              (ctl_pc.LOG_SAYS, ("installer.py", "putback.py", "dlssupdate.py", "ui/ctl_pc.py",
+                                                 "ui/remixpage.py"))):
             printed = engine_lines(*modules)
             for key in set(keys) - put_together:
                 line = re.sub(r"\{\w+\}", "{}", t_in("en", key))
@@ -561,6 +564,104 @@ class Pages(unittest.TestCase):
             with patch("tkinter.filedialog.askdirectory", return_value="") as ask:
                 a.pick_folder()
             self.assertEqual(ask.call_args.kwargs["title"], t("add.pick_title"))
+
+    def test_the_history_and_my_pc_are_in_the_window_s_language(self):
+        a = self.app
+        lines = [("driver", "Upscaling model: K", {"option": "sr_preset", "choice": "k"}),
+                 ("driver", "Best picture", {"goal": "picture"}), ("windows", "x", {"option": "admin", "choice": "on"}),
+                 *(("undo", re.sub(r"\{\w+\}", "7", t_in("en", key)), {}) for key in ctl_pc.LOG_SAYS)]
+        item = putback.Item(putback.DRIVER, "Game 000", r"C:\x.exe", "Upscaling model, Frame cap", keys=["sr_preset", "fps_cap"])
+        with patch.object(ledger, "history", lambda: [dict(more, kind=k, text=x, game="", at=1) for k, x, more in lines]):
+            i18n.use("en")
+            english = [r["text"] for r in a.pc_history()]
+            self.assertEqual(english[3:], [x for _k, x, _m in lines[3:]])
+            for code in i18n.LANGS:
+                if code == "en":
+                    continue
+                i18n.use(code)
+                said = [r["text"] for r in a.pc_history()]
+                self.assertEqual([x for x, y in zip(said, english) if x == y], [], code)
+                self.no_english(*said, a.pc_item_detail(item), a.pc_item_words(putback.Item(putback.MOD, "", "")))
+
+    def test_a_line_that_was_cut_has_a_tip_with_all_of_it(self):
+        tips = {}
+        with patch.object(self.k, "tip", lambda tag, text: tips.update({tag: text})):
+            short = self.k.line(0, 0, "short", 400, tags=("page",))
+            long = self.k.line(0, 0, "a much longer line " * 9, 120, tags=("page",))
+        self.assertEqual(list(tips.values()), ["a much longer line " * 9])
+        self.assertIn(list(tips)[0], self.c.gettags(long))
+        self.assertEqual((self.c.itemcget(short, "text"), self.c.itemcget(long, "text")[-1]), ("short", "\u2026"))
+        self.c.delete(short, long)
+
+    # ------------------------------------------------------------ many games
+    def test_hiding_many_games_is_one_write_and_one_redraw(self):
+        a = self.app
+        a.picked = {str(g.folder) for g in self.games[:100]}
+        with patch.object(prefs, "set_") as write, patch.object(a, "refresh") as draw:
+            a.hide_picked()
+        self.assertEqual(([c.args[0] for c in write.call_args_list], draw.call_count, len(a.hidden())),
+                         (["hidden_games"], 1, 100))
+        a._hidden_cache = None
+
+    def test_only_the_dlss_rows_near_the_view_are_drawn(self):
+        a = self.app
+        a.dlss_data = self.dlss_state(len(self.games))
+        self.addCleanup(setattr, a, "dlss_data", None)
+        self.shell.show("dlss")
+        self.pump(0.1)
+        page = self.shell.page
+
+        def drawn():
+            return [i for i, row in enumerate(page.list) if row["drawn"]]
+        self.assertEqual(len(page.list), len(self.games))
+        self.assertLess(len(drawn()), 40)
+        self.c.yview_moveto(1.0)
+        page.scrolled()
+        self.pump(0.05)
+        self.assertIn(len(self.games) - 1, drawn())
+        self.assertNotIn(20, drawn())
+        self.assertLess(len(drawn()), 60)
+
+    def test_a_running_job_keeps_the_bottom_line(self):
+        a = self.app
+        a.busy, a.action = True, "installing"
+        self.shell.busy("installing into Game 001")
+        a._side_line("reading Game 002")
+        self.assertIn("Game 001", self.bottom())
+        a.busy = False
+        a._side_line("reading Game 002")
+        self.assertIn("Game 002", self.bottom())
+        self.shell.busy("")
+
+    def test_the_search_field_is_as_empty_as_the_filter(self):
+        a = self.app
+        a.query = "zzz"
+        self.shell.show("library", remember=False)
+        self.pump(0.05)
+        a.query = ""
+        self.shell.show("dlss")
+        self.shell.show("library", remember=False)
+        self.pump(0.05)
+        self.assertEqual([f.entry.get() for f in self.k._widgets.values() if f.entry.get() == "zzz"], [])
+
+    def test_vr_reads_the_games_again_after_a_scan(self):
+        page = self.app.vr_page
+        page.found, page.looking = {}, False
+        page.games_changed()
+        self.assertIsNone(page.found)
+        page.looking = True                 # an answer about the games of before is on its way
+        page.games_changed()
+        with patch.object(page, "look", create=True):
+            page.got_found({"old": []})
+        self.assertNotEqual(page.found, {"old": []})
+        page.looking, page.stale, page.found = False, False, None
+
+    def test_update_all_names_the_game_that_failed(self):
+        a = self.app
+        for code in i18n.LANGS:
+            i18n.use(code)
+            a._on_updated_all((2, [], 0, "", ["Cold Meridian"]))
+            self.assertIn("Cold Meridian", str(self.shell.status_text))
 
     def test_update_all_is_a_job_with_a_name(self):
         a = self.app

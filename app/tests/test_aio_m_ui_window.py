@@ -255,7 +255,7 @@ class WindowShell(Case):
         self.app._whats_new_start(upgraded=True)
         self.win.spin(0.2)
         texts = self.texts()
-        for part in ("probe", "bench", "code", "worked", "diag", "repair", "launch", "keep", "lang"):
+        for part in ("driver", "build", "probe", "bench", "worked", "diag", "repair", "pc", "keep", "lang"):
             self.assertIn(t(f"whatsnew.{part}"), texts)
         self.key(self.shell._escape)
         self.assertIsNone(self.shell.whats_new)

@@ -13,6 +13,10 @@ import threading
 _held = threading.local()
 
 
+class GameBusy(OSError):
+    """Another install, update or restore is writing to this game now."""
+
+
 class GameFolderError(OSError):
     """The folder cannot be written to at all, so waiting changes nothing."""
 
@@ -72,7 +76,7 @@ def locked(folder):
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
-            raise OSError("Another AIO operation is writing to this game. Wait for it to finish.") from error
+            raise GameBusy("Another AIO operation is writing to this game. Wait for it to finish.") from error
         held.add(key)
         try:
             yield
@@ -83,6 +87,10 @@ def locked(folder):
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+# what the lock says when it is not given: a sentence for the person, never a crash
+REFUSALS = (GameFolderError, GameBusy)
 
 
 @contextmanager

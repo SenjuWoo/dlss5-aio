@@ -46,6 +46,7 @@ class VrPage(Page):
         super().__init__(shell)
         self.app = app
         self.found: dict[str, list[str]] | None = None    # game folder -> files found
+        self.stale = False          # the games changed while their folders were read
         self.looking = False
 
     def hidden(self) -> None:
@@ -125,8 +126,20 @@ class VrPage(Page):
             self.app.q.put(("vrfound", out))
         threading.Thread(target=work, daemon=True).start()
 
+    def games_changed(self) -> None:
+        """The library was read again or got a game: so are their folders."""
+        self.found, self.stale = None, self.looking
+        if self.shell.page is self and not self.looking:
+            self.look()
+
     def got_found(self, out) -> None:
-        self.found, self.looking = out, False
+        self.looking = False
+        if self.stale:              # it was about the games of before
+            self.stale = False
+            if self.shell.page is self:
+                self.look()
+            return
+        self.found = out
         if self.shell.page is self:
             self.shell.redraw()
 

@@ -296,6 +296,25 @@ class Reports(Isolated):
     def test_a_runtime_version_is_not_an_address(self):
         self.assertIn("310.9.16.0", public_text("dlssnr 310.9.16.0", ()))
         self.assertNotIn("10.0.0.5", public_text("peer 10.0.0.5", ()))
+        for line in ("libxess.dll 2.0.2.68", "nvngx_dlss.dll 3.7.20.0", "Intel XeSS super resolution  1.3.0.9 -> 2.0.2.68",
+                     "version 1.3.1.78"):
+            self.assertEqual(public_text(line, ()), line)
+        for line in ("connected to 8.8.8.8", "nvngx_dlss.dll from 93.184.216.34:443", "peer 9.9.9.9 -> closed",
+                     "dlss https://1.1.1.1/a.dll", "libxess.dll 192.168.1.20"):
+            self.assertIn("<ip>", public_text(line, ()), line)
+
+    def test_a_password_typed_as_a_launch_option_stays_here(self):
+        said = public_text("game.exe -login bob -password hunter2 --token=abc -windowed -user", ())
+        for word in ("bob", "hunter2", "abc"):
+            self.assertNotIn(word, said)
+        self.assertIn("-windowed -user", said)
+        from core import prefs
+        with patch.object(prefs, "load", return_value={"launch_args": {"a game": "-password hunter2"}, "x": 1}), \
+                patch.object(log, "debug_enabled", return_value=True), patch.object(log, "write") as wrote:
+            log.start("0")
+        said = " ".join(str(call.args[0]) for call in wrote.call_args_list)
+        self.assertIn("set for 1", said)
+        self.assertNotIn("hunter2", said)
 
     def test_four_megabytes_of_log_are_filtered_in_reasonable_time(self):
         line = "12:00:00 [ab12] | INFO | loaded C:\\Users\\someone\\Games\\bin\\nvngx_dlssnr.dll 310.8.0.0\n"

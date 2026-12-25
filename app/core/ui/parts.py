@@ -92,7 +92,6 @@ def history(k, x, y, w, rows, tags=("page",), with_game=True) -> int:
         if with_game:
             c.create_text(x + a, y, text=T.fit(str(r.get("game") or "\u2013"), f, b - T.px(14)), font=f,
                           fill=T.TEXT, anchor="w", tags=tags)
-        c.create_text(x + a + b, y, text=T.fit(str(r["text"]), f, w - a - b), font=f, fill=T.MUTED, anchor="w",
-                      tags=tags)
+        k.line(x + a + b, y, str(r["text"]), w - a - b, tags=tags)
         y += T.px(26)
     return y

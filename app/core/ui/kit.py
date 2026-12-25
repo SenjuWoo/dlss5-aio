@@ -416,6 +416,16 @@ class Kit:
         self.c.delete("kit_tip")
 
     # ------------------------------------------------------------ text
+    def line(self, x, y, s, room, colour=T.MUTED, size=9, tags=()) -> int:
+        """One line cut to `room`. Where it had to be cut, a tip has all of it."""
+        said = T.fit(s, T.mono(size), room)
+        cut = self.uid("line") if said != s else ""
+        item = self.c.create_text(x, y, text=said, fill=colour, font=T.mono(size), anchor="w",
+                                  tags=(*tags, cut) if cut else tags)
+        if cut:
+            self.tip(cut, s)
+        return item
+
     def text(self, x, y, s, colour=T.TEXT, size=10, bold=False, anchor="w",
              tags=(), width=None):
         kw = {"width": width} if width else {}

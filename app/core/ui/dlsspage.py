@@ -54,6 +54,8 @@ class DlssPage(Page):
         self._progress_item = None
         self._job_btn = None
         self._cover_wait = None
+        self.list: list[dict] = []          # every row: what it says, where, is it drawn
+        self._places: dict[str, str] = {}   # game folder -> the tag its row always has
 
     def shown(self) -> None:
         if self.app.dlss_due():
@@ -74,7 +76,8 @@ class DlssPage(Page):
         tags = ("page",)
         data = a.dlss_state()
         rows = a.dlss_rows()
-        todo = a.dlss_todo()
+        todo = a.dlss_todo(rows)
+        self.list = []
         busy = bool(a.dlss_job or a.dlss_scanning)
         title = t("title.dlss")
         c.create_text(pad, T.px(56), text=title, font=T.display(34), fill=T.TEXT, anchor="w", tags=tags)
@@ -133,13 +136,36 @@ class DlssPage(Page):
             head, col = (t("dlss.partly"), T.AMBER) if unknown else (t("dlss.all_current"), T.OK)
         c.create_text(pad, y, text=head, font=T.mono(10, True), fill=col, anchor="w", tags=tags)
         y += T.px(30)
-        waiting = False
         for r in rows:
-            y, w8 = self._row(r, pad, y, width)
-            waiting = waiting or w8
+            m = self._measure(r)
+            place = self._places.setdefault(str(r["g"].folder), f"place_dlss{len(self._places)}")
+            self.list.append({"r": r, "m": m, "y": y, "tag": place, "drawn": False})
+            y += m["h"] + T.px(10)
+        return y + T.px(60)                 # the rows themselves: scrolled(), which every draw ends with
+
+    def scrolled(self) -> None:
+        """Put the rows within a view's height of the window on the canvas and
+        take off those far from it: 400 games were 7,600 items and 3 seconds."""
+        c = self.c
+        if not self.list:
+            return
+        view, top = max(1, c.winfo_height()), max(0.0, c.canvasy(0))
+        waiting = drew = gone = False
+        for i, row in enumerate(self.list):
+            y, h = row["y"], row["m"]["h"]
+            if row["drawn"]:
+                if y + h < top - view * 2 or y > top + view * 3:
+                    c.delete(row["tag"])
+                    row["drawn"], gone = False, True
+            elif i < 2 or y + h > top - view * 0.5 and y < top + view * 1.5:
+                row["drawn"] = drew = True
+                waiting = self._row(row["r"], row["m"], T.px(44), y, self.width, ("page", row["tag"])) or waiting
+        if drew and self.kit.layers:
+            self.shell._raise_layers()
+        if gone:
+            self.kit.prune()
         if waiting and self._cover_wait is None:
-            self._cover_wait = self.c.after(500, self._covers_landed)
-        return y + T.px(60)
+            self._cover_wait = c.after(500, self._covers_landed)
 
     def _band(self, pad, y, width, data) -> int:
         """The scan progress while it runs, else what the numbers rest on."""
@@ -169,8 +195,7 @@ class DlssPage(Page):
             bits.append(t("dlss.offline"))
         elif data.get("unread"):
             bits.append(t("dlss.unread", who=", ".join(str(x) for x in data["unread"])))
-        c.create_text(pad, y, text=T.fit("  \u00b7  ".join(bits), T.mono(9), width - 2 * pad), font=T.mono(9),
-                      fill=T.DIM, anchor="w", tags=tags)
+        self.kit.line(pad, y, "  \u00b7  ".join(bits), width - 2 * pad, T.DIM, tags=tags)
         return y + T.px(40)
 
     def _progress_text(self) -> str:
@@ -217,15 +242,9 @@ class DlssPage(Page):
         return y + T.px(120)
 
     # ------------------------------------------------------------ a row
-    def _row(self, r, pad, y, width):
-        a, c, k = self.app, self.c, self.kit
-        tags = ("page",)
-        g = r["g"]
-        folder = str(g.folder)
+    def _measure(self, r) -> dict:
+        """What a row says and how high that makes it."""
         entries = r["entries"]
-        news = r["news"]
-        dim = bool(r["anticheat"] or r["held"])
-        top = y
         # One line per build: RE Engine keeps a second copy of each runtime
         # under _storage_, and six lines for three runtimes read as six.
         lines: dict[tuple, list] = {}
@@ -237,9 +256,20 @@ class DlssPage(Page):
         ours = bool(r["anticheat"]) and any(e.state == du.UPDATED for e in entries)
         links = holds + bool(r["restorable"] and not ours)
         h = max(T.px(96), T.px(52) + len(lines) * T.px(24) + T.px(10), T.px(74) + links * T.px(24))
-        result = a.dlss_results.get(folder)
+        result = self.app.dlss_results.get(str(r["g"].folder))
         if result:
             h += T.px(24) if result[0] else T.px(44)
+        return {"lines": lines, "holds": holds, "ours": ours, "result": result, "h": h}
+
+    def _row(self, r, m, pad, top, width, tags) -> bool:
+        """Draw it; is its cover still being read?"""
+        a, c, k = self.app, self.c, self.kit
+        g = r["g"]
+        folder = str(g.folder)
+        entries = r["entries"]
+        news = r["news"]
+        dim = bool(r["anticheat"] or r["held"])
+        lines, holds, ours, result, h = m["lines"], m["holds"], m["ours"], m["result"], m["h"]
         job = a.dlss_job == folder
         free = not (a.dlss_job or a.dlss_scanning or a.busy)
         # the record sits on a plate; the update button is what marks it as behind
@@ -297,7 +327,7 @@ class DlssPage(Page):
             # an anti-cheat game is dimmed as a whole, but a file this tool already
             # replaced is a change like any other and reads as one
             self._entry_line(e, news.get(e.family) or {}, x, ly, room, dim and e.state != du.UPDATED, copies,
-                             blocked=any(e is b for b in r.get("blocked", ())))
+                             blocked=any(e is b for b in r.get("blocked", ())), tags=tags)
             ly += T.px(24)
         if result:
             ok, text = result
@@ -359,11 +389,10 @@ class DlssPage(Page):
             k.link(bx + T.px(4), ly2, t("btn.restore"), lambda: a.dlss_restore(g) if free else None,
                    glyph="back", colour=T.MUTED if free else T.DIM, tags=tags,
                    tip=t("dlss.tip_restore"))
-        return top + h + T.px(10), waiting
+        return waiting
 
-    def _entry_line(self, e, new, x, y, room, dim, copies=1, blocked=False):
+    def _entry_line(self, e, new, x, y, room, dim, copies=1, blocked=False, tags=("page",)):
         c = self.c
-        tags = ("page",)
         f = T.mono(10)
         fam = e.family
         vendor = "nvidia" if fam.startswith("dlss") else ("intel" if fam.startswith(("xess", "xell")) else "amd")

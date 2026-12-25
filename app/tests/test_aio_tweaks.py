@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core import ledger, prefs, tweaks as tw
+from core import gpupref, ledger, prefs, tweaks as tw
 
 EXE = r"C:\Games\Fixture\game.exe"
 L, G = (tw.LAYERS, EXE.lower()), (tw.GRAPHICS, EXE.lower())
@@ -57,6 +57,52 @@ class Words(Case):
         self.reg.values[G] += "SwapEffectUpgradeEnable=0;"
         self.assertEqual(tw.restore(EXE), (2, 0))
         self.assertEqual(self.reg.values, {L: "~ WIN7RTM", G: "SwapEffectUpgradeEnable=0;"})
+
+    def test_a_second_option_after_somebody_elses_word_goes_back_too(self):
+        """The text with our first word in it was taken for what was there before."""
+        tw.apply(EXE, "Fixture", {"fso": "off", "gpu": "high"})
+        self.reg.values[L] += " WIN7RTM"
+        self.reg.values[G] += "SwapEffectUpgradeEnable=1;"
+        tw.apply(EXE, "Fixture", {"admin": "on", "gpu": "saving"})
+        self.assertEqual(tw.restore(EXE), (3, 0))
+        self.assertEqual(self.reg.values, {L: "~ WIN7RTM", G: "SwapEffectUpgradeEnable=1;"})
+
+    def test_the_persons_word_comes_back_when_the_text_changed_in_between(self):
+        self.reg.values[L] = "~ RUNASADMIN"
+        tw.apply(EXE, "Fixture", {"admin": tw.DEFAULT})
+        self.reg.values[L] = "~ WIN8RTM"
+        tw.apply(EXE, "Fixture", {"dpi": "game"})
+        self.assertEqual(tw.restore(EXE), (2, 0))
+        self.assertEqual(sorted(self.reg.values[L].split()), ["RUNASADMIN", "WIN8RTM", "~"])
+
+    def test_a_second_write_that_is_refused_leaves_the_first_one_ours(self):
+        tw.apply(EXE, "Fixture", {"gpu": "high"})
+        with patch.object(self.reg, "set", side_effect=PermissionError(13, "access denied")):
+            self.assertEqual(list(tw.apply(EXE, "Fixture", {"gpu": "saving"}).failed), ["gpu"])
+        self.assertTrue(tw.read(EXE)["gpu"].ours)
+        self.assertEqual(tw.restore(EXE), (1, 0))
+        self.assertEqual(self.reg.values, {})
+
+    def test_a_choice_made_here_takes_the_installs_over(self):
+        """One registry value, two records: whichever was undone last put
+        the other one's High performance back."""
+        both = type("Both", (), {"get": lambda _s, n: self.reg.get(tw.GRAPHICS, n),
+                                 "set": lambda _s, n, v: self.reg.set(tw.GRAPHICS, n, v),
+                                 "delete": lambda _s, n: self.reg.delete(tw.GRAPHICS, n)})()
+        for choice, stays in (("saving", {G: "GpuPreference=1;"}), ("high", {G: "GpuPreference=2;"}), (tw.DEFAULT, {})):
+            for undo_first in ("install", "setting"):
+                with self.subTest(choice, first=undo_first), patch.object(gpupref, "backend", both):
+                    records, _theirs = gpupref.apply([EXE])
+                    self.assertEqual(self.reg.values, {G: "GpuPreference=2;"})
+                    tw.apply(EXE, "Fixture", {"gpu": choice}, installs=records)
+                    self.assertEqual(self.reg.values, stays)
+                    if undo_first == "install":
+                        gpupref.restore(records)
+                        self.assertEqual(self.reg.values, stays)
+                    tw.restore(EXE)
+                    self.assertEqual(self.reg.values, {})
+                    gpupref.restore(records)
+                    self.assertEqual((self.reg.values, ledger.targets(tw.KIND)), ({}, []))
 
     def test_a_choice_changed_since_is_left(self):
         tw.apply(EXE, "Fixture", {"dpi": "game"})
@@ -127,6 +173,25 @@ class Label(Case):
         with self.assertRaises(OSError):
             tw.set_indicator(True, refuse)
         self.assertEqual((self.value, ledger.held(tw.KIND)), (None, {}))
+
+
+class Elevated(unittest.TestCase):
+    def test_the_tool_started_as_administrator_is_windows_own(self):
+        import ctypes
+        from core import systools
+        asked = []
+
+        class Shell:
+            @staticmethod
+            def ShellExecuteExW(info):
+                asked.append(info._obj.lpFile)
+                return 0
+        own = systools.system_tool("reg")
+        with tempfile.TemporaryDirectory() as other, patch.dict(os.environ, {"SystemRoot": other}), \
+                patch.object(ctypes, "WinDLL", return_value=Shell()):
+            with self.assertRaises(OSError):
+                tw._elevated(["add", "nothing"])
+        self.assertEqual(asked, [own])
 
 
 class Caches(unittest.TestCase):

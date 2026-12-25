@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core import dlssupdate, installer, ledger, nvprofile as nv, prefs, putback, recipes, tweaks
+from core import dlssupdate, installer, ledger, nvprofile as nv, prefs, putback, recipes, remixdl, tweaks
 
 
 class Goals(unittest.TestCase):
@@ -97,6 +97,21 @@ class PutBack(unittest.TestCase):
         # uninstall and restore write their own lines
         self.assertEqual([(h["kind"], h["text"]) for h in ledger.history()],
                          [("undo", "Driver settings are back to what they were")])
+
+    def test_a_remix_mod_goes_last_and_files_that_stay_are_counted(self):
+        self.world()
+        g = self.game("A")
+        self.swap(dlssupdate, "restore", lambda g, families=None: dlssupdate.Report(kept=1))
+        self.swap(remixdl, "installed", lambda d: {"mod_url": "https://github.com/who/mod"} if d == g.install_dir else None)
+        self.swap(remixdl, "remove", lambda d, log=None: self.did.append(("mod", d)) or [])
+        items = putback.find([g])
+        self.assertEqual([(i.kind, i.detail, i.keys) for i in items],
+                         [("install", "", []), ("files", "nvngx_dlss.dll", []), ("mod", "who/mod", []),
+                          ("driver", "Upscaling model", ["sr_preset"])])
+        got = putback.run(list(reversed(items)))
+        self.assertEqual([d[0] for d in self.did], ["install", "mod", "driver"])
+        self.assertEqual([(i.kind, n) for i, n in got.kept], [("files", 1), ("driver", 2)])
+        self.assertIn("RTX Remix mod removed", [h["text"] for h in ledger.history()])
 
     def test_a_failure_and_a_running_game_do_not_stop_the_rest(self):
         self.world(running=("Busy",))

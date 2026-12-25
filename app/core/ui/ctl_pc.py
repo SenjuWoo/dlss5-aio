@@ -13,8 +13,26 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from .. import dlssupdate, gpu, ledger, log, net, nvprofile, putback, recipes, syscheck, tweaks
+from .. import dlssupdate, gpu, installer, ledger, log, net, nvprofile, putback, recipes, syscheck, tweaks
 from ..i18n import t, t_or, tn
+from .shell import from_engine
+
+# What the engine writes into the history, besides a setting and a goal.
+LOG_SAYS = ("pc.log_installed", "pc.log_removed", "pc.log_mod_in", "pc.log_mod_out", "pc.log_back", "pc.log_drv_back",
+            "pc.log_win_back", "pc.log_again", "pc.log_files", "pc.log_files_back", "pc.log_label_on",
+            "pc.log_label_off", "pc.log_cache", "pc.log_spare")
+SETTINGS = {"driver": nvprofile, "windows": tweaks}
+
+
+def history_words(r: dict) -> str:
+    """A line of the history in the window's language. Settings are kept by
+    name; one this version does not know is shown as it was written."""
+    option = SETTINGS[r["kind"]].BY_KEY.get(r.get("option")) if r.get("kind") in SETTINGS else None
+    if option is not None:
+        return f"{option_title(option)}: {choice_label(option, str(r.get('choice')))}"
+    if isinstance(r.get("goal"), str):
+        return t_or("goal." + r["goal"], r["text"])
+    return from_engine(r["text"], LOG_SAYS)
 
 
 def option_title(option) -> str:
@@ -139,7 +157,8 @@ class PcControl:
             rep = nvprofile.apply(exe, g.name, {key: choice})
             if key in rep.failed:
                 return False, rep.failed[key]
-            ledger.note("driver", g.name, f"{option.title}: {nvprofile.label(option, choice)}", exe)
+            ledger.note("driver", g.name, f"{option.title}: {nvprofile.label(option, choice)}", exe,
+                        option=key, choice=choice)
             return True, ""
         self._drv_job(g, key, work, f"{option_title(option)}: {choice_label(option, choice)}")
 
@@ -147,10 +166,11 @@ class PcControl:
         option = tweaks.BY_KEY[key]
 
         def work(exe):
-            rep = tweaks.apply(exe, g.name, {key: choice})
+            rep = tweaks.apply(exe, g.name, {key: choice}, installs=installer.gpu_records(g) if key == "gpu" else ())
             if key in rep.failed:
                 return False, rep.failed[key]
-            ledger.note("windows", g.name, f"{option.title}: {tweaks.label(option, choice)}", exe)
+            ledger.note("windows", g.name, f"{option.title}: {tweaks.label(option, choice)}", exe,
+                        option=key, choice=choice)
             return True, ""
         self._drv_job(g, key, work, f"{option_title(option)}: {choice_label(option, choice)}")
 
@@ -168,7 +188,7 @@ class PcControl:
             rep = nvprofile.apply(exe, g.name, changes)
             if not rep.done:
                 return False, "; ".join(dict.fromkeys(rep.failed.values())) or t("drv.nothing_changed")
-            ledger.note("driver", g.name, f"{recipe.title}: {len(rep.done)} driver settings", exe)
+            ledger.note("driver", g.name, recipe.title, exe, goal=recipe.key)
             return True, tn("drv.goal_partly", len(rep.failed)) if rep.failed else ""
         self._drv_job(g, "goal", work, t_or("goal." + recipe.key, recipe.title))
 
@@ -183,7 +203,7 @@ class PcControl:
             rep = nvprofile.apply(exe, g.name, want)
             if not rep.done:
                 raise OSError("; ".join(dict.fromkeys(rep.failed.values())) or t("drv.nothing_changed"))
-            ledger.note("driver", g.name, f"{recipe.title}: {len(rep.done)} driver settings", exe)
+            ledger.note("driver", g.name, recipe.title, exe, goal=recipe.key)
             return True
         title = t_or("goal." + recipe.key, recipe.title)
         self._drv_many(games, title, tn("ask.goal_many", len(games), goal=title), one)
@@ -257,7 +277,7 @@ class PcControl:
             rep = nvprofile.reapply(exe, g.name)
             if rep.failed and not rep.done:
                 return False, "; ".join(dict.fromkeys(rep.failed.values()))
-            ledger.note("driver", g.name, f"{len(rep.done)} driver settings written again", exe)
+            ledger.note("driver", g.name, f"Driver settings written again: {len(rep.done)}", exe)
             return True, ""
         self._drv_job(g, "reapply", work, t("drv.reapplied"))
 
@@ -369,8 +389,7 @@ class PcControl:
         def work():
             if tweaks.set_indicator(on) != on:
                 raise OSError(t("pc.label_same"))
-            text = "DLSS label " + ("turned on" if on else "turned off")
-            ledger.note("label", "", text)
+            ledger.note("label", "", "DLSS label turned on" if on else "DLSS label turned off")
             return t("pc.label_on") if on else t("pc.label_off")
         self._pc_run("label", work)
 
@@ -380,8 +399,10 @@ class PcControl:
 
         def work():
             freed, held = tweaks.clear_caches()
-            ledger.note("cache", "", f"Shader caches cleared, {freed / 1024 ** 2:.0f} MB")
-            return t("pc.cache_done", mb=f"{freed / 1024 ** 2:.0f}") + (" " + tn("pc.cache_held", held) if held else "")
+            mb = f"{freed / 1024 ** 2:.0f}"
+            size = mb + " MB"
+            ledger.note("cache", "", f"Shader caches cleared, {size}")
+            return t("pc.cache_done", mb=mb) + (" " + tn("pc.cache_held", held) if held else "")
         self._pc_run("cache", work)
 
     @staticmethod
@@ -447,6 +468,9 @@ class PcControl:
                 self.after_removed(item.obj)
             elif item.kind == putback.FILES:
                 self.dlss_reread(item.obj)
+            elif item.kind == putback.MOD:
+                self.forget_row(item.obj)
+                self.remix_page.mod_removed(item.obj)
         self.drv.clear()
         self._idle()
         self.watch_refresh()
@@ -454,6 +478,9 @@ class PcControl:
         lines = [f"{self.pc_item_words(i)}: {why}" for i, why in got.skipped]
         for line in lines:
             self.write(line, "warn")
+        for item, n in got.kept:
+            self.write(f"{self.pc_item_words(item)}: "
+                       + (t("pc.kept_newer") if item.kind == putback.FILES else tn("drv.kept", n)))
         said = tn("pc.put_back_n", len(got.done))
         self.write(said, "ok")
         self.shell.status(said)
@@ -463,13 +490,20 @@ class PcControl:
         for page in ("pc", "library", "dlss", "game"):
             self.refresh(page, soft=page != "dlss")
 
-    KIND_WORDS = {putback.INSTALL: "pc.kind_install", putback.FILES: "pc.kind_files",
+    KIND_WORDS = {putback.INSTALL: "pc.kind_install", putback.FILES: "pc.kind_files", putback.MOD: "pc.kind_mod",
                   putback.DRIVER: "pc.kind_driver", putback.WINDOWS: "pc.kind_windows",
                   putback.LABEL: "pc.kind_label"}
 
     def pc_item_words(self, item) -> str:
         what = t(self.KIND_WORDS[item.kind])
         return f"{item.game}: {what}" if item.game else what
+
+    @staticmethod
+    def pc_item_detail(item) -> str:
+        """The files, or the settings by their names in the window's language."""
+        if item.keys:
+            return ", ".join(option_title(SETTINGS[item.kind].BY_KEY[k]) for k in item.keys)
+        return item.detail
 
     def pc_history(self, g=None, most: int = 60) -> list[dict]:
         """The latest lines, of one game when it is given."""
@@ -479,4 +513,4 @@ class PcControl:
             rows = [r for r in rows if r.get("game") == g.name or (
                 r.get("target") and (str(Path(r["target"])).lower() == exe
                                      or str(r["target"]).lower().startswith(folder + os.sep)))]
-        return rows[:most]
+        return [dict(r, text=history_words(r)) for r in rows[:most]]

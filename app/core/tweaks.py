@@ -24,7 +24,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import ledger
+from . import gpupref, ledger, systools
 
 KIND = "windows"
 LAYERS = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
@@ -228,12 +228,37 @@ def read(exe) -> dict[str, State]:
             continue
         rec = held.get(option.key)
         out[option.key] = State(_choice(option, have),
-                                rec is not None and rec.get("wrote") == (have or ledger.ABSENT))
+                                ledger.ours(have or ledger.ABSENT, rec))
     return out
 
 
-def apply(exe, game: str, changes: dict) -> Report:
-    """Set options for one program; DEFAULT gives one back to Windows."""
+def _whole(store: str, held: dict, now, wrote, base) -> dict:
+    """The record of the whole text, for putting it back byte for byte. Only
+    while nobody else wrote into it: a text with a word of ours in it is not
+    what was there before, and its options go back one by one instead."""
+    raw = held.get(RAW + store)
+    if raw is not None:
+        return {RAW + store: ledger.replacing(now, wrote, raw)} if ledger.ours(now, raw) else {}
+    if base is None or any(k in BY_KEY and BY_KEY[k].store == store for k in held):
+        return {}
+    return {RAW + store: {"was": base, "wrote": wrote}}
+
+
+def _at_first(option: Option, exe, have, text, installs) -> tuple:
+    """(the option's words, the whole text) before this tool. An install sets
+    High performance by itself on a PC with two graphics cards: a choice made
+    here takes that over, so the value has one record and not two. No text
+    when somebody else wrote into it after the install."""
+    if option.key == "gpu" and have == [f"{gpupref.TOKEN}={gpupref.HIGH}"]:
+        for rec in installs or ():
+            if isinstance(rec, dict) and _program(rec.get("exe", "")).lower() == _program(exe).lower():
+                return ledger.ABSENT, (rec.get("was") or ledger.ABSENT) if text == rec.get("wrote") else None
+    return have, text
+
+
+def apply(exe, game: str, changes: dict, installs=()) -> Report:
+    """Set options for one program; DEFAULT gives one back to Windows.
+    `installs`: the graphics preferences an install of this game wrote."""
     out = Report()
     name = _program(exe)
     held = ledger.held(KIND, exe)       # Unreadable stops here, before any write
@@ -246,29 +271,46 @@ def apply(exe, game: str, changes: dict) -> Report:
             continue
         try:
             was = backend.get(option.store, name)
-            now = _split(option.store, was)
-            have = _have(option, now)
-            if {w.upper() for w in have} != {w.upper() for w in words}:
-                wrote = _place(option, now, words)
-                raw = RAW + option.store
-                absent = ledger.ABSENT
-                items = {
-                    option.key: {"was": ledger.before(have or absent, held.get(option.key)),
-                                 "wrote": list(words) or absent},
-                    raw: {"was": ledger.before(absent if was is None else was, held.get(raw)),
-                          "wrote": wrote or absent}}
+            now, raw, absent = _split(option.store, was), RAW + option.store, ledger.ABSENT
+            have, text = _have(option, now) or absent, absent if was is None else was
+            first, base = _at_first(option, exe, have, text, () if option.key in held else installs)
+            same = {w.upper() for w in _have(option, now)} == {w.upper() for w in words}
+            if not same or first != have:
+                wrote = text if same else _place(option, now, words) or absent
+                items = {option.key: ledger.replacing(have, list(words) or absent, held.get(option.key)),
+                         **_whole(option.store, held, text, wrote, base)}
+                if first != have:
+                    items[option.key]["was"] = first
+                if raw in held and raw not in items:
+                    ledger.release(KIND, exe, [raw])
+                    held.pop(raw)
                 ledger.hold(KIND, exe, game, items)
                 held.update(items)
                 if backend.get(option.store, name) != was:
                     raise OSError("the setting changed while it was being written")
-                _put(option.store, name, wrote)
-                if backend.get(option.store, name) != (wrote or None):
+                if not same:
+                    _put(option.store, name, "" if wrote == absent else wrote)
+                if backend.get(option.store, name) != (None if wrote == absent else wrote):
                     raise OSError("Windows did not keep the setting")
             out.done.append(key)
         except OSError as e:
             out.failed[key] = str(e)
+    _confirm(exe, held)
     _tidy(exe)
     return out
+
+
+def _confirm(exe, held: dict) -> None:
+    """Each record says what is really there, also after a write that was refused."""
+    now = {}
+    for store in {BY_KEY[k].store for k in held if k in BY_KEY}:
+        try:
+            text = backend.get(store, _program(exe))
+        except OSError:
+            continue
+        now[RAW + store] = ledger.ABSENT if text is None else text
+        now |= {o.key: _have(o, _split(store, text)) or ledger.ABSENT for o in OPTIONS if o.store == store}
+    ledger.confirm(KIND, exe, now)
 
 
 def _place(option: Option, now: list[str], words) -> str:
@@ -317,8 +359,8 @@ def restore(exe) -> tuple[int, int]:
         if not mine:
             continue
         now = backend.get(store, name)
-        raw = held.get(RAW + store) or {}
-        if raw and (ledger.ABSENT if now is None else now) == raw.get("wrote"):
+        raw = held.get(RAW + store)
+        if ledger.ours(ledger.ABSENT if now is None else now, raw):
             # nobody touched it since: the old text goes back byte for byte
             was = raw.get("was")
             _put(store, name, "" if was == ledger.ABSENT else str(was))
@@ -330,7 +372,7 @@ def restore(exe) -> tuple[int, int]:
             have = _have(option, words) or ledger.ABSENT
             if have == rec.get("was"):
                 back += 1
-            elif have != rec.get("wrote"):
+            elif not ledger.ours(have, rec):
                 kept += 1
             else:
                 was = rec.get("was")
@@ -435,9 +477,9 @@ def _elevated(args: list[str]) -> None:
                     ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE),
                     ("hProcess", wintypes.HANDLE)]
 
-    tool = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "reg.exe"
+    tool = systools.system_tool("reg")
     info = Info(cbSize=ctypes.sizeof(Info), fMask=0x40, lpVerb="runas",
-                lpFile=str(tool), lpParameters=subprocess.list2cmdline(args), nShow=0)
+                lpFile=tool, lpParameters=subprocess.list2cmdline(args), nShow=0)
     shell = ctypes.WinDLL("shell32", use_last_error=True)
     if not shell.ShellExecuteExW(ctypes.byref(info)):
         code = ctypes.get_last_error()

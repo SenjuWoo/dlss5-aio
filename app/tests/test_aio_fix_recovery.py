@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_aio_m_install_bench as bench  # noqa: E402
 from core import (dlss, games, gpupref, installer, mfg, net, optiscaler, ownfg, pe,  # noqa: E402
-                  prefs, reengine, refw, sources)
+                  prefs, putback, reengine, refw, sources)
 
 OPT, Crash, write = installer.Options, bench.Crash, bench.write
 NATIVE = OPT(path=dlss.NATIVE, native_dlss=True)
@@ -48,7 +48,11 @@ class Killed:
             self.n += 1
             if self.at and self.n >= self.at:
                 raise Crash()
-            return real(*args, **kwargs)
+            try:
+                return real(*args, **kwargs)
+            except PermissionError:
+                self.n -= 1         # a virus scanner was in the file; the app tries that one again
+                raise
         return call
 
     def __enter__(self):
@@ -206,6 +210,126 @@ class Again(Bench):
                     self.assertEqual((root / "nvngx_dlssnr.dll").read_bytes(), b"MZ game v2 of this file")
                     self.assertEqual([p.read_bytes() for p in root.glob("*" + ASIDE)], list(files.values()))
                     self.assertEqual(list(root.glob("*displaced*")), [])
+
+    def patched(self, game, **files):
+        """The game's own update: new files, and a new program."""
+        root = Path(game.folder)
+        for name, data in files.items():
+            write(root / (name + ".dll"), data)
+        with (root / "Game.exe").open("ab") as f:
+            f.write(b"updated")
+
+    def held(self, game, name: str, now: bytes, before: bytes):
+        """The file is the one the update brought; the older one is set aside."""
+        root = Path(game.folder)
+        self.assertEqual((root / name).read_bytes(), now)
+        self.assertEqual([p.read_bytes() for p in root.glob(name + ASIDE)], [before])
+        self.assertEqual([p.name for p in root.glob(name + ".*") if ASIDE not in p.name], [])
+        self.assertFalse(game.installed)
+
+    def test_a_game_update_brings_what_the_install_had_only_moved_away(self):
+        """There is no hash of a file of ours under these names, so the old
+        one went back over the one that belongs to the game now."""
+        uplift = OPT(path=dlss.UPLIFT, native_dlss=True)
+        for number, (name, opt, api) in enumerate((("d3dcompiler_47", NATIVE, "DX11"), ("nvngx_dlssnr", uplift, "DX11"),
+                                                   ("nvngx", OPTI, "DX12"))):
+            for later in ("uninstall", "repair"):
+                with self.subTest(name, later=later):
+                    game = self.make_game(f"{number}{later}", api=api, files={name + ".dll": b"MZ game v1"})
+                    self.install(game, opt)
+                    self.patched(game, **{name: b"MZ game v2 of this file"})
+                    if later == "repair":
+                        self.install(game, opt)
+                    installer.uninstall(game)
+                    self.held(game, name + ".dll", b"MZ game v2 of this file", b"MZ game v1")
+
+    def test_a_file_the_next_install_leaves_alone_is_the_game_s_too(self):
+        """Carried onto a record newer than the update, it was an edit there."""
+        game = self.make_game(api="DX12", files={"nvngx_dlss.dll": b"MZ game v1", "nvngx_dlssnr.dll": b"MZ own"})
+        start = self.snap(game)
+        self.install(game, OPTI, keep_game_dlss=False)
+        rel = "nvngx_dlss.dll"
+        self.assertNotEqual((Path(game.folder) / rel).read_bytes(), b"MZ game v1")
+        self.patched(game, nvngx_dlss=b"MZ game v2 of this file")
+        self.install(game, OPTI)
+        self.assertNotIn(rel, self.record(game)["files"])
+        installer.uninstall(game)
+        self.held(game, rel, b"MZ game v2 of this file", b"MZ game v1")
+        self.assertEqual(self.snap(game)["nvngx_dlssnr.dll"], start["nvngx_dlssnr.dll"])
+
+    def test_an_install_that_was_killed_and_then_a_game_update(self):
+        """Named in the record before the copy was made, a backup that never
+        came to be locked the folder for good."""
+        for number, (opt, api, name) in enumerate(((NATIVE, "DX11", "nvngx_dlssnr"), (NATIVE, "DX11", "d3dcompiler_47"),
+                                                   (OPTI, "DX12", "nvngx_dlssnr"))):
+            for at in range(1, 27, 2):
+                with self.subTest(opt.path, name=name, at=at):
+                    game = self.make_game(f"{number}-{at}", api=api, files={name + ".dll": b"MZ game v1"})
+                    with Killed(game.folder, at), self.assertRaises(Crash):
+                        self.install(game, opt)
+                    self.patched(game, **{name: b"MZ game v2 of this file"})
+                    if game.installed:
+                        installer.uninstall(game)
+                    self.assertEqual((Path(game.folder) / (name + ".dll")).read_bytes(), b"MZ game v2 of this file")
+                    self.assertFalse(game.installed)
+
+    def test_a_reinstall_that_was_killed_and_then_a_game_update(self):
+        game = self.make_game(files={"nvngx_dlssnr.dll": b"MZ game v1"})
+        self.install(game, NATIVE)
+        self.new_builds()
+        with Killed(game.folder, 14), self.assertRaises(Crash):
+            self.install(game, NATIVE)
+        self.patched(game, nvngx_dlssnr=b"MZ game v2 of this file")
+        installer.uninstall(game)
+        self.held(game, "nvngx_dlssnr.dll", b"MZ game v2 of this file", b"MZ game v1")
+
+    def test_a_record_from_before_the_stamp_goes_by_its_date(self):
+        for updated in (True, False):
+            with self.subTest(updated=updated):
+                game = self.make_game(f"old {updated}", files={"nvngx_dlssnr.dll": b"MZ game v1"})
+                self.install(game, NATIVE)
+                record = self.record(game)
+                del record["exe_stamp"]
+                man = Path(game.install_dir) / installer.MANIFEST
+                man.write_text(json.dumps(record), encoding="utf8")
+                write(Path(game.folder) / "nvngx_dlssnr.dll", b"MZ another one")
+                now = man.stat().st_mtime
+                os.utime(game.exe, (now, now + (3600 if updated else -3600)))
+                installer.uninstall(game)
+                self.assertEqual((Path(game.folder) / "nvngx_dlssnr.dll").read_bytes(),
+                                 b"MZ another one" if updated else b"MZ game v1")
+
+    def test_a_backup_somebody_deleted(self):
+        for name, suffix in (("nvngx_dlssnr.dll", installer.BACKUP_SUFFIX), ("d3dcompiler_47.dll", installer.SIDELINE_SUFFIX)):
+            with self.subTest(name):
+                game = self.make_game(name[:5], files={name: b"MZ game v1"})
+                self.install(game, NATIVE)
+                (Path(game.folder) / (name + suffix)).unlink()
+                with self.assertRaisesRegex(installer.InstallError, f"original of {name} is gone. Verify the game's files"):
+                    installer.uninstall(game)
+                self.assertTrue(game.installed)
+                write(Path(game.folder) / name, b"MZ game v1")          # the launcher did
+                installer.uninstall(game)
+                self.assertEqual((Path(game.folder) / name).read_bytes(), b"MZ game v1")
+                self.assertFalse(game.installed)
+
+    def test_a_route_change_that_was_killed_is_listed_and_undone(self):
+        """Between the old record and the new one the folder looked untouched,
+        with the whole first install kept inside it."""
+        seen = 0
+        for at in range(8, 20):
+            game = self.make_game(f"switch{at}", api="DX12", files={**HAND, "nvngx_dlssnr.dll": b"MZ own"})
+            start = self.snap(game)
+            self.install(game, NATIVE)
+            with Killed(game.folder, at), self.assertRaises(Crash):
+                self.install(game, OPTI)
+            seen += not (Path(game.install_dir) / installer.MANIFEST).is_file()
+            with self.subTest(at=at):
+                self.assertTrue(game.installed)
+                self.assertEqual([i.kind for i in putback.find([game])][:1], [putback.INSTALL])
+                installer.uninstall(game)
+                self.same(start, self.snap(game))
+        self.assertTrue(seen, "no kill point lay between the two records")
 
     def test_the_same_file_in_a_game_that_did_not_change_is_an_edit(self):
         game = self.make_game()

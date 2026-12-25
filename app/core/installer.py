@@ -48,6 +48,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
@@ -1047,7 +1048,11 @@ def _sweep_parts(root: Path, data: dict, game_root=None) -> None:
     """Delete the staged copies a crash left, up to 230 MB each. The name is
     ours alone, and the game's lock says that nobody is writing one now."""
     names = [n for n in data.get("files") or data.get("dosyalar") or [] if isinstance(n, str)]
-    folders = {root, *(root / d for d in (SHADERS, TEXTURES, INCLUDE, VORT_INCLUDE)), *((root / n).parent for n in names)}
+    sweep_staged({root, *(root / d for d in (SHADERS, TEXTURES, INCLUDE, VORT_INCLUDE)),
+                  *((root / n).parent for n in names)}, root, game_root)
+
+
+def sweep_staged(folders, root: Path, game_root=None) -> None:
     for folder in folders:
         try:
             _safe_target(root, folder, game_root)
@@ -1123,15 +1128,30 @@ def _games_own_now(path: Path, data: dict, exe) -> bool:
     """Did an update of the game put this file here? A DLL we did not write,
     in a game whose program changed since the record was made. Without that
     change it is somebody's edit, which is kept under another name."""
+    return path.suffix.lower() in (".dll", ".exe") and _exe_changed(data, exe) and not _ours_by_content(path, data)
+
+
+def _exe_changed(data: dict, exe) -> bool:
+    """Was the game updated since this record was made? One from before 3.0
+    has no stamp, only the time it was written (_dated): an executable newer
+    than that is the update."""
     then, now = data.get("exe_stamp"), _exe_stamp(exe)
-    return (path.suffix.lower() in (".dll", ".exe") and isinstance(then, list) and now is not None
-            and then != now and not _ours_by_content(path))
+    if now is None or not isinstance(then, list) or len(then) != 2:
+        return False
+    return now[1] > then[1] + 2 if then[0] == "record" and isinstance(then[1], int) else then != now
+
+
+def _dated(data: dict, path: Path) -> dict:
+    if not isinstance(data.get("exe_stamp"), list):
+        with suppress(OSError):
+            data["exe_stamp"] = ["record", int(path.stat().st_mtime)]
+    return data
 
 
 def _supersede(bak: Path, root: Path, game_root=None) -> Path:
     """Give an older original, whose file the game has replaced since, a name
     no uninstall puts back. Not deleted, in case this is wrong."""
-    aside = bak.with_name(bak.name.removesuffix(BACKUP_SUFFIX) + SUPERSEDED_SUFFIX)
+    aside = bak.with_name(bak.name.removesuffix(BACKUP_SUFFIX).removesuffix(SIDELINE_SUFFIX) + SUPERSEDED_SUFFIX)
     _safe_target(root, bak, game_root)
     _safe_target(root, aside, game_root)
     if not aside.exists():
@@ -1156,6 +1176,34 @@ def _new_original(dst: Path, rep: Report, root: Path) -> None:
         rep.written.append(rel)
     _place([(dst, bak, old)], rep, root)
     _keep_time(dst, bak)
+
+
+def _hand_back_updated(rep: Report, root: Path, log) -> None:
+    """Files of the last install the game's own update has replaced since are
+    the game's. Done before anything is written: a step that leaves one alone
+    would carry it onto a record that is newer than the update, and there it
+    is only an edit, for which an uninstall puts the older original back."""
+    prior = rep.prior or {}
+    if not _exe_changed(prior, rep.exe):
+        return
+    for rel in sorted(rep.preinstalled):
+        path = root / rel
+        bak = path.with_name(path.name + BACKUP_SUFFIX)
+        written, original = _record_hash(prior, rel), _record_hash(prior, rel + BACKUP_SUFFIX)
+        if rel.endswith(BACKUP_SUFFIX) or not written or not path.is_file() \
+                or net.sha256(path) in (written, original) or not _games_own_now(path, prior, rep.exe):
+            continue
+        _safe_target(root, path, rep.game_root)
+        if bak.is_file():
+            if original and net.sha256(bak) != original:
+                continue            # _backup and an uninstall say what is wrong with it
+            aside = _supersede(bak, root, rep.game_root)
+            _unlink(bak)
+            rep.notes.append(f"{_rel_file(root, aside)} is the {path.name} this game had before it was updated - "
+                             f"delete it if you do not need it")
+        _forget_restored(rel, rep)
+        _forget_restored(rel + BACKUP_SUFFIX, rep)
+        log(f"      {path.name} came with the game's update and is the game's own now")
 
 
 def _backup(dst: Path, rep: Report, root: Path) -> None:
@@ -1241,6 +1289,11 @@ def _backup(dst: Path, rep: Report, root: Path) -> None:
     if bak.exists():
         digest = net.sha256(bak)
         if net.sha256(dst) != digest:
+            previous = (_previous_manifest(root) if rep.prior is None else rep.prior) or {}
+            if _record_hash(previous, rel) == digest and _games_own_now(dst, previous, rep.exe):
+                _new_original(dst, rep, root)       # an install that stopped after the backup, then an update
+                rep.notes.append(f"backed up the {dst.name} the game's update brought")
+                return
             kept = _displace(dst)
             rep.notes.append(f"kept current {dst.name} as {kept.name} beside its earlier original backup")
         # Already backed up by an earlier install. Do NOT copy again - that
@@ -4049,7 +4102,7 @@ def _previous_manifest(root: Path) -> dict | None:
         if data is None:
             return None
         if isinstance(data, dict):
-            return _rebase(data, root)
+            return _dated(_rebase(data, root), p)
     return None
 
 
@@ -4968,6 +5021,12 @@ def _gpu_records(root: Path, g: games.Game, records) -> list[dict]:
     return out
 
 
+def gpu_records(g: games.Game) -> list[dict]:
+    """The graphics preferences the install in this game wrote."""
+    root = Path(g.install_dir)
+    return _gpu_records(root, g, (_previous_manifest(root) or {}).get("gpu_pref"))
+
+
 def _set_gpu_pref(root: Path, g: games.Game, opt: Options, rep: Report, log) -> None:
     """Apply - or take back, when the box is off - the graphics preference.
 
@@ -5133,11 +5192,19 @@ def _sideline(root: Path, rep: Report, log) -> None:
             _safe_target(root, f, rep.game_root)
             _safe_target(root, moved, rep.game_root)
             digest = net.sha256(f)
+            older = net.sha256(moved) if moved.is_file() else ""
+            previous = (_previous_manifest(root) if rep.prior is None else rep.prior) or {}
+            newer = older not in ("", digest) and _games_own_now(f, previous, rep.exe)
             rep.sidelined.append(f.name)
-            rep.sidelined_hashes[f.name] = net.sha256(moved) if moved.is_file() else digest
+            rep.sidelined_hashes[f.name] = digest if newer else older or digest
             _checkpoint(rep)
-            if moved.exists():
-                if net.sha256(moved) != digest:
+            if newer:                   # from here on this is the one an uninstall puts back
+                aside = _supersede(moved, root, rep.game_root)
+                rep.notes.append(f"{aside.name} is the {f.name} this game had before it was updated - "
+                                 f"delete it if you do not need it")
+                _move_over(f, moved, older)
+            elif moved.exists():
+                if older != digest:
                     kept = _displace(f)
                     rep.notes.append(f"kept changed {f.name} as {kept.name}")
                 _unlink(f)
@@ -5155,8 +5222,13 @@ def _sideline(root: Path, rep: Report, log) -> None:
             f"is too old for the neural pass; Windows' own is used instead")
 
 
-def _restore_sidelined(root: Path, names, log, hashes=None, failed=None) -> list[str]:
-    """Undo _sideline: the game's file goes back under its own name."""
+# Said where an original is gone: nothing here can bring it back.
+VERIFY = "verify the game's files in its launcher, then uninstall again"
+
+
+def _restore_sidelined(root: Path, names, log, hashes=None, failed=None, theirs=None) -> list[str]:
+    """Undo _sideline: the game's file goes back under its own name, unless
+    `theirs` says that the one there by now came with the game's update."""
     back: list[str] = []
     cands = names if isinstance(names, list) else []
     hashes = hashes if isinstance(hashes, dict) else {}
@@ -5170,16 +5242,24 @@ def _restore_sidelined(root: Path, names, log, hashes=None, failed=None) -> list
             _safe_target(root, moved)
             _safe_target(root, orig)
             digest = hashes.get(name)
+            here = net.sha256(orig) if orig.is_file() else ""
             if not moved.is_file():
-                if digest and orig.is_file() and net.sha256(orig) == digest:
-                    continue
-                raise OSError("its recorded original backup is missing; the recovery entry was kept")
-            if not digest or net.sha256(moved) != digest:
+                if not here:
+                    raise OSError(f"its recorded original backup is missing; {VERIFY}")
+                if here != digest:      # no install writes a file of this name
+                    log(f"kept {name}: the one that was moved aside is gone")
+                continue
+            kept = net.sha256(moved)
+            if here and (here == digest or theirs is not None and theirs(orig)):
+                if kept != here:
+                    log(f"kept: {name}, newer than the one this install moved aside; "
+                        f"that one is {_supersede(moved, root).name}")
+                _unlink(moved)
+                continue
+            if not digest or kept != digest:
                 raise OSError("its original bytes cannot be verified; the moved file was kept")
-            if orig.exists():
-                if net.sha256(orig) != digest:
-                    kept = _displace(orig)
-                    log(f"kept changed {name} as {kept.name}")
+            if here:
+                log(f"kept changed {name} as {_displace(orig).name}")
             _atomic_copy(moved, orig)
             _keep_time(moved, orig)
             if _read_only(moved):
@@ -5536,8 +5616,7 @@ def _install_amd(root: Path, amd: dict, rep: "Report", log, begin, prog,
 # an update writes over it. Until the new install is complete the previous one
 # is kept here, whole, so a download that fails half way leaves the game as it
 # was - and putting it back asks the network for nothing.
-KEPT_DIR = ".dlss5-aio-previous"
-KEPT_INDEX = "index.json"
+KEPT_DIR, KEPT_INDEX = games.KEPT.split("/")
 # Written in place by the game and its add-ons: a second name for the same
 # file would change with it.
 _KEPT_COPIED = (".cfg", ".conf", ".ini", ".json", ".log")
@@ -5725,6 +5804,9 @@ def _restore_kept(g, root: Path, data: dict, log) -> list[str] | None:
         try:
             _safe_target(root, dst, g.folder)
             have = net.sha256(dst) if dst.is_file() else ""
+            if have not in ("", row["sha256"], *known) and _games_own_now(dst, now, g.exe):
+                log(f"      kept {row['name']}: the game's own update put it there")
+                continue
             if have != row["sha256"]:
                 if not src.is_file() or net.sha256(src) != row["sha256"]:
                     # not lost when an earlier try put it back and it was changed since
@@ -5752,6 +5834,8 @@ def _restore_kept(g, root: Path, data: dict, log) -> list[str] | None:
         try:
             if _safe_target(root, path, g.folder).is_file():
                 if net.sha256(path) not in known:
+                    if _games_own_now(path, now, g.exe):
+                        continue
                     _displace(path)
                 _unlink(path)
         except net.OutsideError:
@@ -6269,6 +6353,7 @@ def install(g: games.Game, opt: Options, on_step=None, on_prog=None, on_log=None
         rep.preinstalled.clear()
         log(f"    the {previous} route was removed; installing {opt.path}")
         rep.notes.append(f"replaced a previous {previous} install")
+    _hand_back_updated(rep, root, log)
 
     # All destructive cleanup follows validation and the previous route's recovery.
     if move_hand_opti and existing.is_file():
@@ -6997,7 +7082,6 @@ def install(g: games.Game, opt: Options, on_step=None, on_prog=None, on_log=None
             begin("ReShade shader headers")
             for h in sources.RESHADE_HEADERS:
                 dest = root / SHADERS / h
-                dest.parent.mkdir(parents=True, exist_ok=True)
                 _backup(dest, rep, root)
                 _write_bytes(net.fetch_text(sources.RESHADE_HEADERS_BASE + h), dest, rep, root)
                 rep.written.append(str(Path(SHADERS) / h))
@@ -7776,7 +7860,7 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
             raise InstallError("The install record is not an object. No game files were removed.")
         if any(raw.get(k) and not isinstance(raw[k], list) for k in ("files", "dosyalar", "sidelined")):
             raise InstallError("The install record is malformed. No game files were removed.")
-        data = _rebase(_sane_record(raw, log), root)
+        data = _dated(_rebase(_sane_record(raw, log), root), found_man)
         # v1.0/v1.1 used Turkish keys
         files = data.get("files") or data.get("dosyalar") or []
         if found_man != man:
@@ -7883,13 +7967,20 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
         orig = bak.with_name(bak.name[:-len(suffix)])
         original_key = _entry_key(rel[:-len(suffix)])
         if not bak.is_file():
-            expected = _record_hash(data, rel)
+            # The record names it before the copy is made, and a person may
+            # delete it. Without one only the launcher has the original.
+            expected, written = _record_hash(data, rel), _record_hash(data, rel[:-len(suffix)])
             restored.add(original_key)
-            if expected and orig.is_file() and net.sha256(orig) == expected:
-                done(rel, rel[:-len(suffix)])
-                continue
-            stuck.append(rel)
-            log(f"could not restore {orig.name}: its recorded original backup is missing")
+            try:
+                here = net.sha256(orig) if orig.is_file() else ""
+                if expected and here not in ("", expected, written) and not _ours_by_content(orig, data):
+                    log(f"kept {orig.name}: it is not a file of this install, and the backup of the one before is gone")
+                elif not expected or here != expected and (here or not _exe_changed(data, g.exe)):
+                    raise OSError(f"its recorded original backup is missing; {VERIFY}")
+                done(rel, rel[:-len(suffix)], save=True)
+            except OSError as error:
+                stuck.append(rel)
+                log(f"could not restore: {orig.name} ({error})")
             continue
         try:
             if not _permitted(str(orig.absolute())):
@@ -7900,7 +7991,7 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
             backup_digest = net.sha256(bak)
             if orig.is_file() and net.sha256(orig) != backup_digest:
                 written = _record_hash(data, rel[:-len(suffix)])
-                if expected and written and net.sha256(orig) != written and theirs_now(orig):
+                if expected and net.sha256(orig) != written and theirs_now(orig):
                     aside = _supersede(bak, root, g.folder)
                     _unlink(bak)
                     done(rel, rel[:-len(suffix)], save=True)
@@ -7968,9 +8059,12 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
         except Exception as e:
             log(f"could not restore the emulator's render backend: {e}")
             stuck.append("emulator render backend")
-    for name in _restore_sidelined(root, data.get("sidelined"), log, data.get("sidelined_hashes"), stuck):
-        removed.append(name + SIDELINE_SUFFIX)
-        data["sidelined"] = [n for n in data["sidelined"] if n != name]
+    if data.get("sidelined"):
+        for name in _restore_sidelined(root, data["sidelined"], log, data.get("sidelined_hashes"), stuck,
+                                       lambda p: net.sha256(p) != _record_hash(data, p.name) and theirs_now(p)):
+            removed.append(name + SIDELINE_SUFFIX)
+        data["sidelined"] = [n for n in data["sidelined"] if n + SIDELINE_SUFFIX in stuck]
+        done(save=True)
 
     # Compared with one slash and one case: the no-record fallback lists
     # "bin/d3d9.dll" and "D3D9.dll" while the backup sweep finds
@@ -8030,6 +8124,11 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
         # recoverable on retry.
         _write_atomic(man, json.dumps(data, ensure_ascii=False, indent=2))
         _forget_walk(g, root)
+        gone = [Path(rel).name.removesuffix(s) for rel in stuck for s in (*all_suffixes, SIDELINE_SUFFIX)
+                if rel.endswith(s) and not (root / rel).is_file()]
+        if gone:
+            raise InstallError(f"Uninstall is incomplete: the original of {', '.join(gone)} is gone. "
+                               f"{VERIFY[0].upper() + VERIFY[1:]}.")
         raise InstallError("Uninstall is incomplete. Close the game and check the log; the recovery record and unverified files were preserved.")
 
     if during != "switch":
@@ -8139,10 +8238,13 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
     return removed
 
 
-def _ours_by_content(path: Path) -> bool:
+def _ours_by_content(path: Path, data: dict | None = None) -> bool:
     """Is a file on an old record without checksums one this tool installs?
-    Said by what is in it, or by a name no game uses."""
+    Said by what is in it, or by a name no game uses. One of them some do:
+    it is ours in a record of the route that writes it, and in an old one."""
     names = {RENODX, *(n for names in ROUTE_ADDONS.values() for n in names)}
+    if data and data.get("path") not in (None, STANDALONE):
+        names.discard(STANDALONE_BRIDGE)
     return (path.name.lower() in {n.lower() for n in names} or _is_reshade(path)
             or optiscaler.is_optiscaler(path))
 

@@ -267,7 +267,7 @@ class GamePage(Page):
         else:
             lines = self.drivers.in_force(view) or [(t("drv.none_set"), T.MUTED)]
         for text, colour in lines[:5]:
-            c.create_text(x, y, text=T.fit(text, f, w), font=f, fill=colour, anchor="w", tags=tags)
+            k.line(x, y, text, w, colour, tags=tags)
             y += T.px(22)
         y = part(y + T.px(12), t("tab.history"), "history")
         rows = a.pc_history(g, 4)
@@ -643,10 +643,8 @@ class GamePage(Page):
         # the install's warnings (the swap ban, a taken proxy name, 'not
         # supported') went only to the log drawer, which is closed
         for text in warnings[:4]:
-            head, rest = self.headline(drawn(text))
             k.glyph(pad + T.px(20), y, "warn", T.AMBER, 10, anchor="w", tags=tags)
-            line = head + (f" - {rest}" if rest else "")
-            y = self._wrapped(line, pad + T.px(44), y, w - T.px(64), T.TEXT)
+            y = self._wrapped(" ".join(drawn(text).split()), pad + T.px(44), y, w - T.px(64), T.TEXT)
         if len(warnings) > 4:
             c.create_text(pad + T.px(44), y, text=tn("page.more_in_details", len(warnings) - 4), font=T.mono(9),
                           fill=T.DIM, anchor="w", tags=tags)
@@ -1078,6 +1076,9 @@ class GamePage(Page):
         return False
 
     def shown(self) -> None:
+        stale = self.tab != "overview" or self.steps_open
         self.tab = "overview"
         self.steps_open = False
         self.fade_in = True
+        if stale:                   # the shell drew the tab of the last visit
+            self.shell.redraw()
