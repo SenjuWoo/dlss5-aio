@@ -660,6 +660,10 @@
   "dlss.eng_no_replace": "Windows refused to replace {path} ({why}). Nothing was changed. Close the game and its launcher; a read-only file needs its attribute cleared.",
   "dlss.eng_no_put_back": "Windows refused to replace {path} ({why}). Nothing was changed. Close the game and its launcher.",
   "dlss.eng_in_use": "{files}: open in another program, so it could not be read. Close it, then try again.",
+  "dlss.eng_whole": "The install that was here before is back as it was.",
+  "dlss.eng_whole_but": "The install that was here before is back, but without {files} - install it again.",
+  "dlss.eng_not_whole": "The install that was here before could not be put back completely. Close the game and try again; what is missing is kept in {folder}.",
+  "dlss.eng_whole_held": "The install that was here before could not be put back completely: another program is using {folder}. Close it and try again.",
 
   "shell.log": "log",
 

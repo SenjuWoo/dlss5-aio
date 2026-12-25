@@ -660,6 +660,10 @@
   "dlss.eng_no_replace": "Windows 拒绝替换 {path}（{why}）。没有做任何更改。请关闭游戏和它的启动器；只读文件需要先取消只读属性。",
   "dlss.eng_no_put_back": "Windows 拒绝替换 {path}（{why}）。没有做任何更改。请关闭游戏和它的启动器。",
   "dlss.eng_in_use": "{files}：正被其他程序打开，无法读取。请关闭该程序后重试。",
+  "dlss.eng_whole": "之前的安装已原样恢复。",
+  "dlss.eng_whole_but": "之前的安装已恢复，但缺少 {files} - 请重新安装。",
+  "dlss.eng_not_whole": "之前的安装未能完全恢复。请关闭游戏后重试；缺少的部分保存在 {folder} 中。",
+  "dlss.eng_whole_held": "之前的安装未能完全恢复：另一个程序正在使用 {folder}。请关闭它后重试。",
 
   "shell.log": "日志",
 

@@ -28,7 +28,8 @@ ENGINE_SAYS = ("dlss.eng_running", "dlss.eng_running_why", "dlss.eng_none", "dls
              "dlss.eng_mod", "dlss.eng_tool", "dlss.eng_outside", "dlss.eng_not_that_build", "dlss.eng_over_install",
              "dlss.eng_over_changed", "dlss.eng_under_install", "dlss.eng_no_backup", "dlss.eng_both_gone",
              "dlss.eng_full", "dlss.eng_full_same", "dlss.eng_no_write", "dlss.eng_no_replace",
-             "dlss.eng_no_put_back", "dlss.eng_in_use", "dlss.eng_newer")
+             "dlss.eng_no_put_back", "dlss.eng_in_use", "dlss.eng_newer", "dlss.eng_whole", "dlss.eng_whole_but",
+             "dlss.eng_not_whole", "dlss.eng_whole_held")
 
 
 def _first_line(text: str) -> str:

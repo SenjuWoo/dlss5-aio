@@ -104,7 +104,7 @@ and the exit code work in PowerShell and in scripts: 0 is done, 1 failed, 2 a wr
 | `DLSS5-AIO-cli --list-games` | Every game found on this PC, as JSON. |
 | `DLSS5-AIO-cli --scan-all` | The DLSS, FSR and XeSS versions of all of them, as JSON. Writes nothing. |
 | `DLSS5-AIO-cli --update-all` | Updates them, except games that are running, hidden, locked, only played online or have an anti-cheat. |
-| `DLSS5-AIO-cli --restore-all` | Puts every game's own DLSS, FSR and XeSS files back, except in running games. A changed game whose program is missing counts as failed. Neural rendering stays; `--remove` takes it out per game. |
+| `DLSS5-AIO-cli --restore-all` | Puts every game's own DLSS, FSR and XeSS files back, except in running games and in folders Windows does not let it read. A changed game whose program is missing counts as failed. Neural rendering stays; `--remove` takes it out per game. |
 | `DLSS5-AIO-cli "D:\Games\Game" --scan-dlls` | The versions in one game and the newest builds. |
 | `DLSS5-AIO-cli "D:\Games\Game" --update-dlls` | Updates one game, keeping the originals. With `--build 310.9.1` it gets that NVIDIA build instead of the newest. |
 | `DLSS5-AIO-cli "D:\Games\Game" --restore-dlls` | Puts its own files back. |

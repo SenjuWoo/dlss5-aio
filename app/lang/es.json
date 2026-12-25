@@ -660,6 +660,10 @@
   "dlss.eng_no_replace": "Windows no dejó reemplazar {path} ({why}). No se cambió nada. Cierra el juego y su lanzador; a un archivo de solo lectura hay que quitarle ese atributo.",
   "dlss.eng_no_put_back": "Windows no dejó reemplazar {path} ({why}). No se cambió nada. Cierra el juego y su lanzador.",
   "dlss.eng_in_use": "{files}: abierto en otro programa, no se pudo leer. Ciérralo e inténtalo de nuevo.",
+  "dlss.eng_whole": "La instalación anterior está de vuelta tal como estaba.",
+  "dlss.eng_whole_but": "La instalación anterior está de vuelta, pero sin {files} - instálala de nuevo.",
+  "dlss.eng_not_whole": "La instalación anterior no se pudo devolver por completo. Cierra el juego e inténtalo de nuevo; lo que falta está guardado en {folder}.",
+  "dlss.eng_whole_held": "La instalación anterior no se pudo devolver por completo: otro programa está usando {folder}. Ciérralo e inténtalo de nuevo.",
 
   "shell.log": "registro",
 

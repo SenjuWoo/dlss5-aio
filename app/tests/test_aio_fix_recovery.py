@@ -18,8 +18,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_aio_m_install_bench as bench  # noqa: E402
-from core import (dlss, games, gpupref, installer, mfg, net, optiscaler, ownfg, pe,  # noqa: E402
+from core import (dlss, dlssupdate as du, games, gpupref, installer, mfg, net, optiscaler, ownfg, pe,  # noqa: E402
                   prefs, putback, reengine, refw, sources)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "_tools"))
+from fake_pe import dll  # noqa: E402
 
 OPT, Crash, write = installer.Options, bench.Crash, bench.write
 NATIVE = OPT(path=dlss.NATIVE, native_dlss=True)
@@ -302,6 +305,34 @@ class Again(Bench):
                                          b"MZ game v2 of this file" if updated else b"MZ game v1")
                         self.assertFalse((Path(game.folder) / installer.KEPT_DIR).exists())
                         self.assertFalse(game.installed)
+
+    def test_dlss_files_are_changed_only_after_a_cut_off_install_is_whole_again(self):
+        """restore original handed the game's own DLL to an install that was
+        half replaced, and putting that one back wrote over it."""
+        own, built = dll("1.0.0", size=8192), self.base / "built.dll"
+        builds = {"dlss": [{"url": "https://example.invalid/x", "label": "2.0.0", "version": "2.0.0", "raw": "nvngx_dlss.dll"}]}
+        built.write_bytes(dll("2.0.0", size=9000))
+        self.start(patch.object(du, "running", return_value=""))
+        self.start(patch.object(du.runtimecatalog, "resolve", lambda *a, **k: built))
+        does = {"restore": du.restore, "update": lambda g: du.update(g, catalog=builds), "free": du.free_redundant_backups}
+        for number, (what, at) in enumerate((what, at) for what in does for at in (13, 22, 31, 40)):
+            with self.subTest(what, at=at):
+                game = self.make_game(f"dlss {number}", api="DX12", files={"nvngx_dlss.dll": own})
+                target = Path(game.folder) / "nvngx_dlss.dll"
+                self.assertEqual(du.update(game, catalog=builds).error, "")
+                self.install(game, NATIVE, keep_game_dlss=False)
+                whole = target.read_bytes()
+                self.assertNotIn(whole, (own, built.read_bytes()))
+                with Killed(game.folder, at), self.assertRaises(Crash):
+                    self.install(game, OPTI, keep_game_dlss=False)
+                self.assertTrue(installer.is_cut_off(game))
+                rep = does[what](game)
+                self.assertTrue(rep.notes[0].startswith(installer.PUT_BACK_HEAD), rep)
+                self.assertEqual((installer.is_cut_off(game), target.read_bytes()), (False, whole))
+                installer.uninstall(game)
+                self.assertEqual(du.restore(game).error, "")
+                self.assertEqual(target.read_bytes(), own)
+                self.assertEqual([p.name for p in target.parent.glob("nvngx_dlss.dll*")], ["nvngx_dlss.dll"])
 
     def test_a_record_from_before_the_stamp_goes_by_its_date(self):
         for updated in (True, False):

@@ -471,7 +471,8 @@ class Pages(unittest.TestCase):
     def test_the_engines_still_print_the_lines_that_are_translated(self):
         """from_engine() knows a line by its English text: one the engine no
         longer prints would come up in English again, and nobody would see it."""
-        put_together = {"dlss.eng_mod", "dlss.eng_tool", "dlss.eng_outside", "dlss.eng_full_same", "dlss.eng_no_write"}
+        put_together = {"dlss.eng_mod", "dlss.eng_tool", "dlss.eng_outside", "dlss.eng_full_same", "dlss.eng_no_write",
+                        "dlss.eng_whole", "dlss.eng_whole_but", "dlss.eng_not_whole", "dlss.eng_whole_held"}
         for keys, modules in ((ctl_dlss.ENGINE_SAYS, ("dlssupdate.py",)),
                               (ctl_library.SCAN_SAYS, ("games.py", "emulators.py")),
                               (ctl_pc.LOG_SAYS, ("installer.py", "putback.py", "dlssupdate.py", "ui/ctl_pc.py",
@@ -491,6 +492,14 @@ class Pages(unittest.TestCase):
         want = {f"DLSS: {words} - left as it is": f"dlss.eng_{kind}" for kind, words in du.ORIGIN.items()}
         want.update({refused: "dlss.eng_no_write", full: "dlss.eng_full", f"{full} Nothing was changed.":
                      "dlss.eng_full_same"})
+        for head, rest, key in ((installer.PUT_BACK_HEAD, "{} as it was.", "whole"),
+                                (installer.PUT_BACK_HEAD, "{}, but without {} - install it again.", "whole_but"),
+                                (installer.PUT_BACK_STUCK, "{}. Close the game and try again; what is missing is kept in "
+                                 "{}.", "not_whole"),
+                                (installer.PUT_BACK_STUCK, "{}: another program is using {}. Close it and try again.",
+                                 "whole_held")):
+            self.assertIn(rest, engine_lines("installer.py"))
+            want[rest.replace("{}", head, 1).replace("{}", "x.dll")] = f"dlss.eng_{key}"
         for line, key in want.items():
             i18n.use("en")
             self.assertEqual(uishell.from_engine(line, (key,)), line)

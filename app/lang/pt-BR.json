@@ -660,6 +660,10 @@
   "dlss.eng_no_replace": "O Windows não deixou trocar {path} ({why}). Nada foi alterado. Feche o jogo e o launcher dele; de um arquivo somente leitura é preciso tirar esse atributo.",
   "dlss.eng_no_put_back": "O Windows não deixou trocar {path} ({why}). Nada foi alterado. Feche o jogo e o launcher dele.",
   "dlss.eng_in_use": "{files}: aberto em outro programa, não foi possível ler. Feche-o e tente de novo.",
+  "dlss.eng_whole": "A instalação anterior está de volta como era.",
+  "dlss.eng_whole_but": "A instalação anterior está de volta, mas sem {files} - instale de novo.",
+  "dlss.eng_not_whole": "Não foi possível devolver a instalação anterior por completo. Feche o jogo e tente de novo; o que falta está guardado em {folder}.",
+  "dlss.eng_whole_held": "Não foi possível devolver a instalação anterior por completo: outro programa está usando {folder}. Feche-o e tente de novo.",
 
   "shell.log": "log",
 

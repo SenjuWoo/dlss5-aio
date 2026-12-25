@@ -5781,6 +5781,18 @@ def _put_previous_back(g, root: Path, log) -> str:
     return f"{PUT_BACK_HEAD} as it was."
 
 
+def is_cut_off(g) -> bool:
+    """Did an install of this game end between the old one and the new one?"""
+    return _kept(Path(g.install_dir)) is not None
+
+
+def finish_cut_off(g) -> str:
+    """For whatever else is about to change the game's files: half replaced,
+    nothing on disk says yet which of them stay. "" when nothing was cut off;
+    else what became of it, PUT_BACK_STUCK in front when it is still so."""
+    return _put_previous_back(g, Path(g.install_dir), lambda *_: None)
+
+
 def _restore_kept(g, root: Path, data: dict, log) -> list[str] | None:
     """The work of _put_previous_back: the names that could not be kept after
     all, or None when a file is in use."""
@@ -7853,6 +7865,7 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
     root = g.install_dir
     man = root / MANIFEST
     removed: list[str] = []
+    left_over = (root / games.KEPT).is_file()
     if not during and _kept(root) is not None:
         # A crash, or a file in use, left an install half replaced. The one
         # before it goes back first: its record says whose every file is.
@@ -7884,6 +7897,8 @@ def uninstall(g: games.Game, on_log=None, during: str = "") -> list[str]:
             log(f"found an install recorded by an older version "
                 f"({found_man.name})")
     if found_man is None:
+        if left_over and not (root / games.KEPT).is_file():
+            return removed          # the last uninstall did it all but for this file
         raise InstallError("No install record was found. Unproven game files were preserved; no filename-based cleanup was attempted.")
     if not isinstance(data.get("hashes"), dict):
         log("Legacy install: files without byte ownership are preserved. Recorded originals can be restored while their backups are retained.")

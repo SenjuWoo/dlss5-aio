@@ -66,7 +66,9 @@ class PutBack(unittest.TestCase):
         whole = ledger.path().read_text(encoding="utf8")
         self.assertEqual((ledger.problem(), len(putback.find([]))), ("", 1))
         for text in (whole[:-20], "", '{"version": 1, "held": {"windows": []}}',
-                     '{"version": 1, "held": {"windows": {"x": {"items": 5}}}}'):
+                     '{"version": 1, "held": {"windows": {"x": {"items": 5}}}}',
+                     '{"version": 1, "held": {"windows": {"x": {"items": {"fso": "off"}}}}, "log": []}',
+                     '{"version": 1, "held": {}, "log": {"old": "history"}}', "[" * 200_000):
             ledger.path().write_text(text, encoding="utf8")
             self.assertEqual(putback.find([]), [])
             self.assertIn("changes.json", ledger.problem())

@@ -56,6 +56,17 @@ def _empty() -> dict:
     return {"version": VERSION, "held": {}, "log": []}
 
 
+def _is_record(data) -> bool:
+    """Every level has the shape this module writes. What is skipped instead
+    of refused here would be missing from the list of changes in force, and
+    gone for good with the next write."""
+    def all_dicts(d) -> bool:
+        return isinstance(d, dict) and all(isinstance(v, dict) for v in d.values())
+    return (isinstance(data, dict) and isinstance(data.get("log", []), list) and all_dicts(data.get("held"))
+            and all(all_dicts(kind) and all(all_dicts(rec.get("items")) for rec in kind.values())
+                    for kind in data["held"].values()))
+
+
 def _load() -> dict:
     try:
         text = path().read_text(encoding="utf8")
@@ -65,17 +76,13 @@ def _load() -> dict:
         raise Unreadable(f"{path().name} cannot be read: {e}") from e
     try:
         data = json.loads(text)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise Unreadable(f"{path().name} is damaged: {e}") from e
-    held_ = data.get("held") if isinstance(data, dict) else None
-    if not isinstance(held_, dict) or not all(
-            isinstance(kind, dict) and all(isinstance(rec, dict) and isinstance(rec.get("items"), dict)
-                                           for rec in kind.values()) for kind in held_.values()):
+    if not _is_record(data):
         raise Unreadable(f"{path().name} is not a change record")
     if type(data.get("version")) is not int or data["version"] > VERSION:
         raise Unreadable(f"{path().name} was written by a newer version of this tool")
-    if not isinstance(data.get("log"), list):
-        data["log"] = []
+    data.setdefault("log", [])
     return data
 
 

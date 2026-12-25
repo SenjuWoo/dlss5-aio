@@ -232,8 +232,12 @@ class FailedInstall(Bench):
             installer.uninstall(game)
             self.assertTrue((root / installer.KEPT_DIR / installer.KEPT_INDEX).is_file())
             self.assertIsNone(installer._kept(root))
-        self.assertIsNone(installer._kept(root))
+            self.assertFalse(game.installed)        # the window offers no uninstall for an index alone
+        self.assertEqual(installer.uninstall(game), [])
+        self.assertFalse((root / installer.KEPT_DIR).exists())
         self.same(start, self.snap(game))
+        with self.assertRaisesRegex(installer.InstallError, "No install record"):
+            installer.uninstall(game)
 
     def test_an_original_without_its_backup_is_never_deleted(self):
         game, _start, scanner = self.half_replaced("only copy")

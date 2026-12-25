@@ -924,6 +924,28 @@ def games_hint(folder: Path) -> str:
             "administrator rights.")
 
 
+def _closed(g, rep: Report) -> bool:
+    name = running(g)
+    if name:
+        rep.refused = R_RUNNING
+        rep.error = f"{name} is running from this game's folder. Close it first."
+    return not name
+
+
+def _whole(g, rep: Report) -> bool:
+    """A DLSS 5 install that was cut off goes back to what it was before
+    first. Until then the file and the backups of both sides do not say which
+    is the game's own, and what is moved here is written over there."""
+    said = installer.finish_cut_off(g)
+    if said.startswith(installer.PUT_BACK_STUCK):
+        rep.error = said
+        return False
+    if said:
+        rep.notes.append(said)
+        foldertree.forget(Path(g.folder))
+    return True
+
+
 def _guards(g, allow_anticheat: bool, rep: Report) -> bool:
     if getattr(g, "bitness", None) != 64:
         rep.refused = R_32BIT
@@ -1072,10 +1094,7 @@ def free_redundant_backups(g) -> Report:
     """Delete the backups redundant_backups() names, each one only after the
     two files were compared byte for byte right before."""
     rep = Report()
-    name = running(g)
-    if name:
-        rep.refused = R_RUNNING
-        rep.error = f"{name} is running from this game's folder. Close it first."
+    if not (_closed(g, rep) and _whole(g, rep)):
         return rep
     rows = load_record(g)
     for p in _backed_up(g, rows):
@@ -1286,7 +1305,7 @@ def update(g, families=None, build: str | None = None, allow_anticheat: bool = F
     that mods and tools brought as well.
     """
     rep = Report()
-    if not _guards(g, allow_anticheat, rep):
+    if not _guards(g, allow_anticheat, rep) or not _whole(g, rep):
         return rep
     rep.notes += settle(g)
     entries = [e for e in scan(g) if families is None or e.family in families]
@@ -1391,6 +1410,8 @@ def restore(g, families=None) -> Report:
     rep = Report()
     known = _backed_up(g, load_record(g))
     if known:
+        if installer.is_cut_off(g) and not (_closed(g, rep) and _whole(g, rep)):
+            return rep
         _sweep(g, known)
     rep.notes += settle(g)
     rows = load_record(g)
@@ -1398,12 +1419,7 @@ def restore(g, families=None) -> Report:
     targets = sorted((p for p in _backed_up(g, rows) if p.name.lower() in FAMILY_OF
                       and (families is None or FAMILY_OF[p.name.lower()] in families)),
                      key=lambda p: (ORDER[FAMILY_OF[p.name.lower()]], str(p).lower()))
-    if not targets:
-        return rep
-    name = running(g)
-    if name:
-        rep.refused = R_RUNNING
-        rep.error = f"{name} is running from this game's folder. Close it first."
+    if not targets or not _closed(g, rep):
         return rep
     stay: list[str] = []            # why a backup was not put back
     for p in targets:

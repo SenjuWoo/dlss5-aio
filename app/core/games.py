@@ -202,7 +202,7 @@ class Game:
         """
         d = self.install_dir
         records = [d / m for m in MARKER_FILES if m.endswith(".json")]
-        if any(p.is_file() and not _rolled_back(p) for p in records) or (d / KEPT).is_file():
+        if any(p.is_file() and not _rolled_back(p) for p in records) or _still_kept(d):
             return True
         if not any((d / m).is_file() for m in MARKER_FILES if not m.endswith(".json")):
             return False
@@ -214,6 +214,16 @@ class Game:
     @property
     def bit_label(self) -> str:
         return f"{self.bitness}-bit" if self.bitness else "?"
+
+
+def _still_kept(d: Path) -> bool:
+    """Is an install kept here that has yet to go back? An index alone says
+    nothing: another program had it open when the rest was cleaned up."""
+    index = d / KEPT
+    try:
+        return index.is_file() and any(p.name != index.name for p in index.parent.iterdir())
+    except OSError:
+        return True
 
 
 def _store_exe(g: Game, said) -> None:
